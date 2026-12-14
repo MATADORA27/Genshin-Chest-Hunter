@@ -926,7 +926,7 @@ class ChestHunter(tk.Tk):
         threading.Thread(target=load_map_tiles, daemon=True).start()
 
     def open_screen_check(self):
-        """Capture the game screen after a short countdown for visual calibration."""
+        """Capture the selected game monitor, isolate the minimap, and locate the player arrow."""
         if Image is None or ImageTk is None:
             messagebox.showerror(
                 "Не найден Pillow",
@@ -937,13 +937,13 @@ class ChestHunter(tk.Tk):
 
         win = tk.Toplevel(self)
         win.title("Проверка экрана игры")
-        win.geometry("980x650")
-        win.minsize(720, 480)
+        win.geometry("980x680")
+        win.minsize(720, 520)
         win.configure(bg="#07110d")
 
         status = ttk.Label(
             win,
-            text="Выбери монитор с игрой. Затем нажми «Сделать снимок» и переключись в Genshin Impact.",
+            text="Выбери монитор с игрой. Нажми «Сделать снимок» и переключись в Genshin Impact.",
             wraplength=920,
             padding=12
         )
@@ -959,10 +959,14 @@ class ChestHunter(tk.Tk):
         )
         monitor_box.pack(side="left", padx=8)
 
-        preview = tk.Label(win, bg="#101d17", fg="#e5f5eb", text="Здесь появится снимок экрана")
+        preview = tk.Label(
+            win, bg="#101d17", fg="#e5f5eb",
+            text="Здесь появится снимок экрана"
+        )
         preview.pack(fill="both", expand=True, padx=12, pady=8)
 
         image_ref = {"photo": None}
+        captured = {"screen": None, "minimap": None}
         closed = {"value": False}
 
         def capture():
@@ -984,18 +988,165 @@ class ChestHunter(tk.Tk):
                         shot = shot.crop((mid, 0, shot.width, shot.height))
                     else:
                         shot = shot.crop((0, 0, mid, shot.height))
+
                 original_size = shot.size
-                shot.thumbnail((940, 520), Image.Resampling.LANCZOS)
-                photo = ImageTk.PhotoImage(shot)
+
+                # For the confirmed 1920x1080 game capture, the minimap sits in
+                # the upper-left corner. Use a compact square around the map
+                # circle, excluding most of the quest banner and party UI.
+                if shot.width >= 1600 and shot.height >= 900:
+                    left = int(shot.width * 0.015)
+                    top = int(shot.height * 0.035)
+                    right = int(shot.width * 0.155)
+                    bottom = int(shot.height * 0.285)
+                    minimap_crop = shot.crop((left, top, right, bottom))
+                else:
+                    crop_width = min(360, max(220, int(shot.width * 0.19)))
+                    crop_height = min(360, max(220, int(shot.height * 0.30)))
+                    minimap_crop = shot.crop((0, 0, min(crop_width, shot.width),
+                                              min(crop_height, shot.height)))
+
+                captured["screen"] = shot.copy()
+                captured["minimap"] = minimap_crop.copy()
+
+                display = shot.copy()
+                display.thumbnail((940, 500), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(display)
                 image_ref["photo"] = photo
                 preview.configure(image=photo, text="")
                 status.configure(
                     text=f"Снимок получен: {original_size[0]}×{original_size[1]} "
                          f"(весь рабочий стол: {desktop_size[0]}×{desktop_size[1]}). "
-                         "Проверь, что игра и мини-карта видны целиком."
+                         f"Область мини-карты выделена: {minimap_crop.width}×{minimap_crop.height} px. "
+                         "Нажми «Показать мини-карту»."
                 )
+                minimap_button.configure(state="normal")
             except Exception as exc:
                 status.configure(text="Не удалось захватить экран: " + str(exc))
+
+        def find_player_arrow(image):
+            """Find a compact connected cyan component near the expected player-marker area."""
+            rgb = image.convert("RGB")
+            w, h = rgb.size
+            x0, x1 = int(w * 0.20), int(w * 0.80)
+            y0, y1 = int(h * 0.18), int(h * 0.82)
+
+            # Build a small binary mask for saturated cyan/blue pixels.
+            mask = set()
+            for yy in range(y0, y1):
+                for xx in range(x0, x1):
+                    r, g, b = rgb.getpixel((xx, yy))
+                    if r < 115 and g > 135 and b > 155 and (g - r) > 45 and (b - r) > 55:
+                        mask.add((xx, yy))
+
+            if len(mask) < 5:
+                return None, len(mask), None
+
+            # Connected-component grouping prevents unrelated cyan pixels elsewhere
+            # in the crop from pulling the marker estimate away from the arrow.
+            components = []
+            remaining = set(mask)
+            while remaining:
+                seed = remaining.pop()
+                stack = [seed]
+                component = [seed]
+                while stack:
+                    px, py = stack.pop()
+                    for ny in range(py - 1, py + 2):
+                        for nx in range(px - 1, px + 2):
+                            point = (nx, ny)
+                            if point in remaining:
+                                remaining.remove(point)
+                                stack.append(point)
+                                component.append(point)
+                if len(component) >= 5:
+                    cx = sum(p[0] for p in component) / len(component)
+                    cy = sum(p[1] for p in component) / len(component)
+                    components.append((component, cx, cy))
+
+            if not components:
+                return None, len(mask), None
+
+            # Prefer a compact component close to the center of the minimap crop.
+            # This is still a visual candidate, not a world-coordinate estimate.
+            expected_x, expected_y = w * 0.50, h * 0.38
+            components.sort(
+                key=lambda item: (
+                    ((item[1] - expected_x) / max(1, w)) ** 2
+                    + ((item[2] - expected_y) / max(1, h)) ** 2
+                    + max(0, len(item[0]) - 90) / 9000
+                )
+            )
+            component, cx, cy = components[0]
+            return (cx, cy), len(component), (min(p[0] for p in component),
+                                               min(p[1] for p in component),
+                                               max(p[0] for p in component),
+                                               max(p[1] for p in component))
+
+        def show_minimap():
+            crop = captured.get("minimap")
+            if crop is None:
+                messagebox.showinfo(
+                    "Мини-карта", "Сначала сделай снимок игрового экрана.", parent=win
+                )
+                return
+
+            crop_win = tk.Toplevel(win)
+            crop_win.title("Мини-карта и положение персонажа")
+            crop_win.geometry("620x560")
+            crop_win.configure(bg="#07110d")
+
+            ttk.Label(
+                crop_win,
+                text="Выделенная область мини-карты. Нажми кнопку ниже для поиска голубой стрелки персонажа.",
+                wraplength=580,
+                padding=12
+            ).pack(fill="x")
+
+            shown = crop.copy()
+            shown.thumbnail((580, 420), Image.Resampling.LANCZOS)
+            display_scale_x = shown.width / crop.width
+            display_scale_y = shown.height / crop.height
+            marker, hits, bounds = find_player_arrow(crop)
+            if marker:
+                from PIL import ImageDraw
+                draw = ImageDraw.Draw(shown)
+                mx, my = marker[0] * display_scale_x, marker[1] * display_scale_y
+                radius = max(6, int(9 * display_scale_x))
+                if bounds:
+                    bx0, by0, bx1, by1 = bounds
+                    draw.rectangle(
+                        (bx0 * display_scale_x, by0 * display_scale_y,
+                         bx1 * display_scale_x, by1 * display_scale_y),
+                        outline="#39d98a", width=3
+                    )
+                draw.ellipse((mx-radius, my-radius, mx+radius, my+radius),
+                             outline="#39d98a", width=3)
+                draw.line((mx-14, my, mx+14, my), fill="#39d98a", width=2)
+                draw.line((mx, my-14, mx, my+14), fill="#39d98a", width=2)
+
+            photo = ImageTk.PhotoImage(shown)
+            image_label = tk.Label(crop_win, image=photo, bg="#101d17")
+            image_label.image = photo
+            image_label.pack(fill="both", expand=True, padx=12, pady=8)
+
+            if marker:
+                result_text = (
+                    f"Стрелка найдена предварительно: X={marker[0]:.1f}, Y={marker[1]:.1f} "
+                    f"в области мини-карты. Пикселей-кандидатов: {hits}. "
+                    "Это координаты внутри изображения, не координаты Тейвата."
+                )
+            else:
+                result_text = (
+                    "Стрелка пока не распознана уверенно. Проверь, что мини-карта видна "
+                    "и персонаж не закрывает её значками интерфейса."
+                )
+            ttk.Label(
+                crop_win, text=result_text, wraplength=580, padding=8
+            ).pack(anchor="w")
+            ttk.Button(
+                crop_win, text="Закрыть", command=crop_win.destroy
+            ).pack(anchor="e", padx=12, pady=10)
 
         def countdown(seconds=3):
             if closed["value"]:
@@ -1018,6 +1169,11 @@ class ChestHunter(tk.Tk):
             bottom, text="Сделать снимок (3 секунды)",
             command=lambda: countdown(3)
         ).pack(side="left")
+        minimap_button = ttk.Button(
+            bottom, text="Показать мини-карту",
+            command=show_minimap, state="disabled"
+        )
+        minimap_button.pack(side="left", padx=8)
         ttk.Button(bottom, text="Закрыть", command=close_window).pack(side="right")
         win.protocol("WM_DELETE_WINDOW", close_window)
 
