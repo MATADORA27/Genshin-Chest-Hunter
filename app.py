@@ -590,10 +590,12 @@ class ChestHunter(tk.Tk):
         ttk.Label(controls, text="● Несобранный", foreground="#f06b62").pack(side="left", padx=8)
         ttk.Label(controls, text="● Собран", foreground="#39d98a").pack(side="left", padx=8)
         ttk.Label(controls, text="● Проверить", foreground="#79b8ff").pack(side="left", padx=8)
+        ttk.Button(controls, text="Построить маршрут", command=lambda: build_map_route()).pack(side="right", padx=(6, 0))
         ttk.Button(controls, text="Отметить выбранный собранным", command=lambda: mark_selected_done()).pack(side="right")
 
         state = {"selected": None, "photo": None, "base": None, "map_origin": None,
-                 "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0, "drag": None, "ready": False}
+                 "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0, "drag": None, "ready": False,
+                 "route": [], "route_visible": False}
         point_items = {}
         tile_cache_dir = os.path.join(DB_DIR, "map_tiles")
         os.makedirs(tile_cache_dir, exist_ok=True)
@@ -673,6 +675,27 @@ class ChestHunter(tk.Tk):
             oy = (height-image.height)/2 + state["pan_y"]
             canvas.create_image(ox, oy, image=state["photo"], anchor="nw", tags=("map_image",))
             origin_x, origin_y, map_scale, tx0, ty0 = state["map_origin"]
+
+            def to_canvas(point):
+                return (
+                    ((float(point[5]) + origin_x) * map_scale - tx0 * 256) * display_scale + ox,
+                    ((float(point[6]) + origin_y) * map_scale - ty0 * 256) * display_scale + oy,
+                )
+
+            # Draw a suggested route beneath the chest markers.
+            if state["route_visible"] and len(state["route"]) > 1:
+                route_coords = []
+                for route_row in state["route"]:
+                    route_coords.extend(to_canvas(route_row))
+                canvas.create_line(*route_coords, fill="#39d98a", width=2, dash=(7, 4),
+                                   smooth=False, tags=("route_line",))
+                for number, route_row in enumerate(state["route"][:60], 1):
+                    rx, ry = to_canvas(route_row)
+                    canvas.create_oval(rx-8, ry-8, rx+8, ry+8, fill="#123d2a",
+                                       outline="#b5ffd6", width=1, tags=("route_number",))
+                    canvas.create_text(rx, ry, text=str(number), fill="#ffffff",
+                                       font=("Segoe UI", 7, "bold"), tags=("route_number",))
+
             for row in rows:
                 cid, name, subregion, chest_type, status, x, y = row
                 mx = ((float(x)+origin_x)*map_scale - tx0*256) * display_scale + ox
@@ -686,6 +709,48 @@ class ChestHunter(tk.Tk):
                                           tags=(f"chest_{cid}",))
                 canvas.tag_bind(item, "<Button-1>", lambda event, chest_id=cid: select_point(chest_id))
                 point_items[cid] = item
+
+        def build_map_route():
+            # This is a geometric draft only; it does not account for cliffs, paths,
+            # elevation, combat, teleporters, or the player's current position.
+            remaining = [r for r in rows if r[4] != "Собран" and r[5] is not None and r[6] is not None]
+            if not remaining:
+                messagebox.showinfo("Маршрут", "В выбранном регионе/участке нет несобранных точек с координатами.", parent=win)
+                return
+            center_x = sum(float(r[5]) for r in remaining) / len(remaining)
+            center_y = sum(float(r[6]) for r in remaining) / len(remaining)
+            start_index = min(range(len(remaining)), key=lambda i:
+                               (float(remaining[i][5])-center_x)**2 + (float(remaining[i][6])-center_y)**2)
+            current = remaining.pop(start_index)
+            ordered = [current]
+            while remaining:
+                cx, cy = float(current[5]), float(current[6])
+                next_index = min(range(len(remaining)), key=lambda i:
+                                  (float(remaining[i][5])-cx)**2 + (float(remaining[i][6])-cy)**2)
+                current = remaining.pop(next_index)
+                ordered.append(current)
+            state["route"] = ordered
+            state["route_visible"] = True
+            draw_map()
+
+            route_win = tk.Toplevel(win)
+            route_win.title("Черновой маршрут — " + self.region.get())
+            route_win.geometry("720x560")
+            route_win.configure(bg="#07110d")
+            ttk.Label(route_win, text=f"Точек в маршруте: {len(ordered)}", padding=10).pack(anchor="w")
+            ttk.Label(route_win,
+                      text="Порядок рассчитан по близости координат. Это не игровой навигатор: маршрут не учитывает рельеф, дороги, высоту, препятствия, телепорты и положение персонажа.",
+                      wraplength=680, padding=(10, 0, 10, 8)).pack(anchor="w")
+            route_box = tk.Listbox(route_win, bg="#101d17", fg="#e5f5eb",
+                                   selectbackground="#16734a", font=("Segoe UI", 9))
+            route_box.pack(fill="both", expand=True, padx=10, pady=6)
+            for index, item in enumerate(ordered, 1):
+                route_box.insert("end", f"{index}. {item[1]} — {item[2]} — {item[3]} [{float(item[5]):g}, {float(item[6]):g}]")
+            bottom = ttk.Frame(route_win, padding=10)
+            bottom.pack(fill="x")
+            ttk.Button(bottom, text="Скрыть линию маршрута",
+                       command=lambda: (state.update(route_visible=False), draw_map())).pack(side="left")
+            ttk.Button(bottom, text="Закрыть", command=route_win.destroy).pack(side="right")
 
         def select_point(chest_id):
             row = next((r for r in rows if r[0] == chest_id), None)
@@ -742,7 +807,12 @@ class ChestHunter(tk.Tk):
 
     def route_order(self):
         con=self.db()
-        rows=con.execute("SELECT id,name,subregion,x,y FROM chests WHERE region=? AND status!='Собран' AND x IS NOT NULL AND y IS NOT NULL",(self.region.get(),)).fetchall()
+        query = "SELECT id,name,subregion,x,y FROM chests WHERE region=? AND status!='Собран' AND x IS NOT NULL AND y IS NOT NULL"
+        args = [self.region.get()]
+        if self.subregion.get() != "Все участки":
+            query += " AND subregion=?"
+            args.append(self.subregion.get())
+        rows=con.execute(query,args).fetchall()
         con.close()
         if not rows:
             messagebox.showinfo("Маршрут","Пока нет непроверенных точек с координатами X/Y. Сначала импортируй проверенный CSV с координатами.")
@@ -753,7 +823,7 @@ class ChestHunter(tk.Tk):
             idx=min(range(len(remaining)),key=lambda i:(remaining[i][3]-current[0])**2+(remaining[i][4]-current[1])**2)
             item=remaining.pop(idx);ordered.append(item);current=(item[3],item[4])
         win=tk.Toplevel(self);win.title("Порядок обхода — "+self.region.get());win.geometry("650x500")
-        ttk.Label(win,text="Черновой порядок по близости точек (не учитывает рельеф и вертикальность мира).",wraplength=610).pack(anchor="w",padx=12,pady=10)
+        ttk.Label(win,text="Черновой порядок по близости координат (не учитывает дороги, рельеф, высоту, препятствия, телепорты и положение персонажа).",wraplength=610).pack(anchor="w",padx=12,pady=10)
         box=tk.Listbox(win,font=("Segoe UI",10));box.pack(fill="both",expand=True,padx=12,pady=8)
         for i,r in enumerate(ordered,1):box.insert("end",f"{i}. {r[1]} — {r[2]}  [{r[3]:g}, {r[4]:g}]")
         ttk.Button(win,text="Закрыть",command=win.destroy).pack(anchor="e",padx=12,pady=10)
