@@ -254,6 +254,7 @@ class ChestHunter(tk.Tk):
         ttk.Button(actions, text="Отметить собранным", command=self.mark_done).pack(side="left", padx=6)
         ttk.Button(actions, text="Удалить", command=self.delete_chest).pack(side="left", padx=6)
         ttk.Button(actions, text="Карта сундуков", command=self.open_chest_map).pack(side="left", padx=6)
+        ttk.Button(actions, text="Проверка экрана", command=self.open_screen_check).pack(side="left", padx=6)
         ttk.Button(actions, text="Построить порядок обхода", command=self.route_order).pack(side="left", padx=6)
         ttk.Button(actions, text="Импорт CSV", command=self.import_csv).pack(side="right", padx=6)
         ttk.Button(actions, text="Экспорт CSV", command=self.export_csv).pack(side="right", padx=6)
@@ -804,6 +805,78 @@ class ChestHunter(tk.Tk):
         ttk.Label(win, text="", padding=(0, 1)).pack()
         ttk.Label(win, text="Загрузка карты и тайлов… при первом запуске потребуется интернет.", padding=(12, 4)).pack(anchor="w")
         threading.Thread(target=load_map_tiles, daemon=True).start()
+
+    def open_screen_check(self):
+        """Capture the game screen after a short countdown for visual calibration."""
+        if Image is None or ImageTk is None:
+            messagebox.showerror(
+                "Не найден Pillow",
+                "Для захвата и просмотра экрана нужен Pillow. "
+                "Добавь pillow в команду установки зависимостей и пересобери приложение."
+            )
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Проверка экрана игры")
+        win.geometry("980x650")
+        win.minsize(720, 480)
+        win.configure(bg="#07110d")
+
+        status = ttk.Label(
+            win,
+            text="Нажми «Сделать снимок», затем за 3 секунды переключись в Genshin Impact.",
+            wraplength=920,
+            padding=12
+        )
+        status.pack(fill="x")
+
+        preview = tk.Label(win, bg="#101d17", fg="#e5f5eb", text="Здесь появится снимок экрана")
+        preview.pack(fill="both", expand=True, padx=12, pady=8)
+
+        image_ref = {"photo": None}
+        closed = {"value": False}
+
+        def capture():
+            if closed["value"]:
+                return
+            try:
+                from PIL import ImageGrab
+                shot = ImageGrab.grab(all_screens=True)
+                original_size = shot.size
+                shot.thumbnail((940, 520), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(shot)
+                image_ref["photo"] = photo
+                preview.configure(image=photo, text="")
+                status.configure(
+                    text=f"Снимок получен: {original_size[0]}×{original_size[1]}. "
+                         "Проверь, что игра видна целиком и мини-карта не обрезана."
+                )
+            except Exception as exc:
+                status.configure(text="Не удалось захватить экран: " + str(exc))
+
+        def countdown(seconds=3):
+            if closed["value"]:
+                return
+            if seconds > 0:
+                status.configure(
+                    text=f"Переключись в Genshin Impact — снимок через {seconds}…"
+                )
+                win.after(1000, lambda: countdown(seconds - 1))
+            else:
+                capture()
+
+        def close_window():
+            closed["value"] = True
+            win.destroy()
+
+        bottom = ttk.Frame(win, padding=10)
+        bottom.pack(fill="x")
+        ttk.Button(
+            bottom, text="Сделать снимок (3 секунды)",
+            command=lambda: countdown(3)
+        ).pack(side="left")
+        ttk.Button(bottom, text="Закрыть", command=close_window).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", close_window)
 
     def route_order(self):
         con=self.db()
