@@ -15,7 +15,7 @@ DB_PATH = os.path.join(DB_DIR, "chests.sqlite3")
 
 # Regions are separated from the chest database so new regions can be added later.
 REGIONS = {
-    "Мондштадт": ["Город Мондштадт", "Долина Звёздопадов", "Вольфендом", "Винокурня «Рассвет»", "Нагорье ревущих ветров", "Драконий хребет", "Не распределён"],
+    "Мондштадт": ["Город Мондштадт", "Долина Рассвета и Вольфендом", "Горы Светлой Короны", "Озеро Сидра", "Шепчущий лес", "Озеро Звездопадов", "Утёс Звездолова", "Горы Буревестника", "Мыс Веры", "Храм Тысячи ветров", "Спрингвейл", "Винокурня «Рассвет»", "Вольфендом", "Долина ветров", "Ущелье Дадаупа", "Мыс Клятв", "Пляж Сокола", "Риф Маска", "Логово Ужаса Бури", "Утёс Светлой Короны", "Драконий хребет", "Не распределён"],
     "Ли Юэ": ["Гавань Ли Юэ", "Долина Бишуй", "Устье реки Цюнцзи", "Облачное море", "Предместье Лиша", "Разлом", "Не распределён"],
     "Инадзума": ["Остров Наруками", "Каннадзука", "Ясиори", "Ватацуми", "Сэйрай", "Цуруми", "Энканомия", "Не распределён"],
     "Сумеру": ["Лес Авидья", "Долина Ардрави", "Земля Ашаван", "Джунгли Локапал", "Пустыня Колоннад", "Пустыня Хадрамавет", "Гавирех Ладжавард", "Царство Фарахкерт", "Не распределён"],
@@ -30,6 +30,23 @@ AREA_TO_REGION = {1: "Мондштадт", 2: "Ли Юэ", 3: "Инадзума"
                   8: "Фонтейн", 11: "Натлан", 13: "Нод-Край", 16: "Снежная"}
 MAP_DATA_BASE = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/teyvat/"
 MAP_AREAS_URL = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/areas.json"
+MAP_LOCATIONS_URL = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/teyvat/locations.json"
+
+# Russian names for Mondstadt map locations in the public map snapshot.
+MONDSTADT_LOCATION_NAMES = {
+    "坠星山谷": "Долина Звёздопадов", "蒙德城": "Город Мондштадт",
+    "果酒湖": "Озеро Сидра", "低语森林": "Шепчущий лес",
+    "星落湖": "Озеро Звездопадов", "摘星崖": "Утёс Звездолова",
+    "望风山地": "Горы Буревестника", "望风角": "Мыс Веры",
+    "千风神殿": "Храм Тысячи ветров", "苍风高地": "Долина Рассвета и Вольфендом",
+    "清泉镇": "Спрингвейл", "晨曦酒庄": "Винокурня «Рассвет»",
+    "奔狼领": "Вольфендом", "风啸山坡": "Нагорье ревущих ветров",
+    "风起地": "Долина ветров", "达达乌帕谷": "Ущелье Дадаупа",
+    "誓言岬": "Мыс Клятв", "鹰翔海滩": "Пляж Сокола",
+    "马斯克礁": "Риф Маска", "明冠山地": "Горы Светлой Короны",
+    "风龙废墟": "Логово Ужаса Бури", "明冠峡": "Утёс Светлой Короны",
+    "龙脊雪山": "Драконий хребет",
+}
 CHEST_LABEL_TYPES = {17: "Обычный", 44: "Богатый", 45: "Драгоценный", 46: "Роскошный", 269: "Удивительный"}
 
 CHEST_TYPES = ["Обычный", "Богатый", "Драгоценный", "Роскошный", "Удивительный"]
@@ -61,6 +78,44 @@ def ensure_db():
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_chests_external_id ON chests(external_id)")
     con.commit()
     con.close()
+
+def build_location_index(location_rows):
+    """Return Mondstadt map rectangles, including nested named subareas."""
+    entries = []
+    def visit(node, inherited_area=None, parent_name=None, depth=0):
+        area_id = node.get("areaId", inherited_area)
+        bounds = node.get("bounds")
+        if area_id == 1 and isinstance(bounds, list) and len(bounds) == 4:
+            entries.append({
+                "bounds": tuple(float(v) for v in bounds),
+                "name": MONDSTADT_LOCATION_NAMES.get(node.get("name", "")),
+                "parent": parent_name,
+                "depth": depth,
+                "area": abs((float(bounds[2])-float(bounds[0])) * (float(bounds[3])-float(bounds[1]))),
+            })
+        next_parent = node.get("name", parent_name) if node.get("areaId") == 1 else parent_name
+        for child in node.get("children", []) or []:
+            visit(child, area_id, next_parent, depth + 1)
+    for row in location_rows:
+        visit(row)
+    return entries
+
+def find_mondstadt_subregion(x, y, location_index):
+    """Pick the smallest official map rectangle containing the chest point."""
+    matches = []
+    for item in location_index:
+        left, top, right, bottom = item["bounds"]
+        if left <= x <= right and top <= y <= bottom:
+            matches.append(item)
+    if not matches:
+        return "Не распределён"
+    # The smallest rectangle is the most specific named place.
+    matches.sort(key=lambda item: (item["area"], -item["depth"]))
+    for item in matches:
+        if item["name"]:
+            return item["name"]
+    return "Не распределён"
+
 
 class ChestHunter(tk.Tk):
     def __init__(self):
@@ -239,6 +294,8 @@ class ChestHunter(tk.Tk):
         try:
             labels = self._download_json(MAP_DATA_BASE + "labels.json")
             areas = self._download_json(MAP_AREAS_URL)
+            locations = self._download_json(MAP_LOCATIONS_URL)
+            mondstadt_locations = build_location_index(locations)
             area_names = {int(a["id"]): a.get("name", "") for a in areas}
             chest_names = {}
             def walk(nodes):
@@ -277,7 +334,7 @@ class ChestHunter(tk.Tk):
                         continue
                     external_id = str(point["id"])
                     area_name = area_names.get(area_id, "")
-                    subregion = "Не распределён"
+                    subregion = find_mondstadt_subregion(float(point["x"]), float(point["y"]), mondstadt_locations) if region_name == "Мондштадт" else "Не распределён"
                     display_name = f"Сундук #{external_id}"
                     note = "Точка из снимка официальной интерактивной карты"
                     con.execute("""
@@ -314,7 +371,7 @@ class ChestHunter(tk.Tk):
                 "Импорт завершён",
                 f"Обработано и добавлено/обновлено сундуков: {imported}\n"
                 f"Пропущено точек других типов или без региона: {skipped}\n\n"
-                "Статусы ранее импортированных сундуков сохранены."
+                "Для Мондштадта участки определяются по официальным прямоугольникам карты. Статусы ранее импортированных сундуков сохранены."
             )
 
     def rows(self):
