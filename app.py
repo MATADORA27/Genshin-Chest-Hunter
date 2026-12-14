@@ -813,8 +813,6 @@ class ChestHunter(tk.Tk):
             )
             draw_map()
 
-        canvas.bind("<Button-1>", handle_map_click)
-
         def build_map_route():
             # This is a geometric draft only; it does not account for cliffs, paths,
             # elevation, combat, teleporters, or the player's current position.
@@ -879,6 +877,8 @@ class ChestHunter(tk.Tk):
             if chest_id is not None:
                 select_point(chest_id)
                 return "break"
+
+        canvas.bind("<Button-1>", handle_map_click)
 
         def mark_selected_done():
             chest_id = state["selected"]
