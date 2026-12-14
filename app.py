@@ -913,24 +913,63 @@ class ChestHunter(tk.Tk):
                 status.configure(text="Не удалось захватить экран: " + str(exc))
 
         def find_player_arrow(image):
-            """Find the bright cyan player marker near the center of the minimap crop."""
+            """Find a compact connected cyan component near the expected player-marker area."""
             rgb = image.convert("RGB")
             w, h = rgb.size
-            # The player marker is normally near the center of the circular minimap.
-            x0, x1 = int(w * 0.28), int(w * 0.72)
-            y0, y1 = int(h * 0.28), int(h * 0.72)
-            hits = []
+            x0, x1 = int(w * 0.20), int(w * 0.80)
+            y0, y1 = int(h * 0.18), int(h * 0.82)
+
+            # Build a small binary mask for saturated cyan/blue pixels.
+            mask = set()
             for yy in range(y0, y1):
                 for xx in range(x0, x1):
                     r, g, b = rgb.getpixel((xx, yy))
-                    if r < 105 and g > 135 and b > 155 and (g - r) > 55 and (b - r) > 65:
-                        hits.append((xx, yy))
-            if len(hits) < 5:
-                return None, len(hits)
-            # Ignore isolated bright pixels; centroid gives a stable marker estimate.
-            cx = sum(p[0] for p in hits) / len(hits)
-            cy = sum(p[1] for p in hits) / len(hits)
-            return (cx, cy), len(hits)
+                    if r < 115 and g > 135 and b > 155 and (g - r) > 45 and (b - r) > 55:
+                        mask.add((xx, yy))
+
+            if len(mask) < 5:
+                return None, len(mask), None
+
+            # Connected-component grouping prevents unrelated cyan pixels elsewhere
+            # in the crop from pulling the marker estimate away from the arrow.
+            components = []
+            remaining = set(mask)
+            while remaining:
+                seed = remaining.pop()
+                stack = [seed]
+                component = [seed]
+                while stack:
+                    px, py = stack.pop()
+                    for ny in range(py - 1, py + 2):
+                        for nx in range(px - 1, px + 2):
+                            point = (nx, ny)
+                            if point in remaining:
+                                remaining.remove(point)
+                                stack.append(point)
+                                component.append(point)
+                if len(component) >= 5:
+                    cx = sum(p[0] for p in component) / len(component)
+                    cy = sum(p[1] for p in component) / len(component)
+                    components.append((component, cx, cy))
+
+            if not components:
+                return None, len(mask), None
+
+            # Prefer a compact component close to the center of the minimap crop.
+            # This is still a visual candidate, not a world-coordinate estimate.
+            expected_x, expected_y = w * 0.50, h * 0.38
+            components.sort(
+                key=lambda item: (
+                    ((item[1] - expected_x) / max(1, w)) ** 2
+                    + ((item[2] - expected_y) / max(1, h)) ** 2
+                    + max(0, len(item[0]) - 90) / 9000
+                )
+            )
+            component, cx, cy = components[0]
+            return (cx, cy), len(component), (min(p[0] for p in component),
+                                               min(p[1] for p in component),
+                                               max(p[0] for p in component),
+                                               max(p[1] for p in component))
 
         def show_minimap():
             crop = captured.get("minimap")
@@ -956,12 +995,19 @@ class ChestHunter(tk.Tk):
             shown.thumbnail((580, 420), Image.Resampling.LANCZOS)
             display_scale_x = shown.width / crop.width
             display_scale_y = shown.height / crop.height
-            marker, hits = find_player_arrow(crop)
+            marker, hits, bounds = find_player_arrow(crop)
             if marker:
                 from PIL import ImageDraw
                 draw = ImageDraw.Draw(shown)
                 mx, my = marker[0] * display_scale_x, marker[1] * display_scale_y
                 radius = max(6, int(9 * display_scale_x))
+                if bounds:
+                    bx0, by0, bx1, by1 = bounds
+                    draw.rectangle(
+                        (bx0 * display_scale_x, by0 * display_scale_y,
+                         bx1 * display_scale_x, by1 * display_scale_y),
+                        outline="#39d98a", width=3
+                    )
                 draw.ellipse((mx-radius, my-radius, mx+radius, my+radius),
                              outline="#39d98a", width=3)
                 draw.line((mx-14, my, mx+14, my), fill="#39d98a", width=2)
