@@ -814,7 +814,7 @@ class ChestHunter(tk.Tk):
         threading.Thread(target=load_map_tiles, daemon=True).start()
 
     def open_screen_check(self):
-        """Capture the selected game monitor and preview the minimap crop."""
+        """Capture the selected game monitor, isolate the minimap, and locate the player arrow."""
         if Image is None or ImageTk is None:
             messagebox.showerror(
                 "Не найден Pillow",
@@ -877,14 +877,22 @@ class ChestHunter(tk.Tk):
                     else:
                         shot = shot.crop((0, 0, mid, shot.height))
 
-                # Genshin's minimap is in the upper-left corner. Keep a generous
-                # crop around it for the next visual-localization stage.
                 original_size = shot.size
-                crop_width = min(360, max(220, int(shot.width * 0.19)))
-                crop_height = min(360, max(220, int(shot.height * 0.30)))
-                crop_width = min(crop_width, shot.width)
-                crop_height = min(crop_height, shot.height)
-                minimap_crop = shot.crop((0, 0, crop_width, crop_height))
+
+                # For the confirmed 1920x1080 game capture, the minimap sits in
+                # the upper-left corner. Use a compact square around the map
+                # circle, excluding most of the quest banner and party UI.
+                if shot.width >= 1600 and shot.height >= 900:
+                    left = int(shot.width * 0.015)
+                    top = int(shot.height * 0.035)
+                    right = int(shot.width * 0.155)
+                    bottom = int(shot.height * 0.285)
+                    minimap_crop = shot.crop((left, top, right, bottom))
+                else:
+                    crop_width = min(360, max(220, int(shot.width * 0.19)))
+                    crop_height = min(360, max(220, int(shot.height * 0.30)))
+                    minimap_crop = shot.crop((0, 0, min(crop_width, shot.width),
+                                              min(crop_height, shot.height)))
 
                 captured["screen"] = shot.copy()
                 captured["minimap"] = minimap_crop.copy()
@@ -897,49 +905,86 @@ class ChestHunter(tk.Tk):
                 status.configure(
                     text=f"Снимок получен: {original_size[0]}×{original_size[1]} "
                          f"(весь рабочий стол: {desktop_size[0]}×{desktop_size[1]}). "
-                         f"Область мини-карты выделена: {crop_width}×{crop_height} px. "
-                         "Нажми «Показать мини-карту», чтобы проверить вырезанную область."
+                         f"Область мини-карты выделена: {minimap_crop.width}×{minimap_crop.height} px. "
+                         "Нажми «Показать мини-карту»."
                 )
                 minimap_button.configure(state="normal")
             except Exception as exc:
                 status.configure(text="Не удалось захватить экран: " + str(exc))
 
+        def find_player_arrow(image):
+            """Find the bright cyan player marker near the center of the minimap crop."""
+            rgb = image.convert("RGB")
+            w, h = rgb.size
+            # The player marker is normally near the center of the circular minimap.
+            x0, x1 = int(w * 0.28), int(w * 0.72)
+            y0, y1 = int(h * 0.28), int(h * 0.72)
+            hits = []
+            for yy in range(y0, y1):
+                for xx in range(x0, x1):
+                    r, g, b = rgb.getpixel((xx, yy))
+                    if r < 105 and g > 135 and b > 155 and (g - r) > 55 and (b - r) > 65:
+                        hits.append((xx, yy))
+            if len(hits) < 5:
+                return None, len(hits)
+            # Ignore isolated bright pixels; centroid gives a stable marker estimate.
+            cx = sum(p[0] for p in hits) / len(hits)
+            cy = sum(p[1] for p in hits) / len(hits)
+            return (cx, cy), len(hits)
+
         def show_minimap():
             crop = captured.get("minimap")
             if crop is None:
                 messagebox.showinfo(
-                    "Мини-карта",
-                    "Сначала сделай снимок игрового экрана.",
-                    parent=win
+                    "Мини-карта", "Сначала сделай снимок игрового экрана.", parent=win
                 )
                 return
 
             crop_win = tk.Toplevel(win)
-            crop_win.title("Выделенная область мини-карты")
-            crop_win.geometry("620x520")
+            crop_win.title("Мини-карта и положение персонажа")
+            crop_win.geometry("620x560")
             crop_win.configure(bg="#07110d")
 
             ttk.Label(
                 crop_win,
-                text=(
-                    "Это область из верхнего левого угла игрового экрана. "
-                    "Она пока включает мини-карту и соседние элементы интерфейса."
-                ),
+                text="Выделенная область мини-карты. Нажми кнопку ниже для поиска голубой стрелки персонажа.",
                 wraplength=580,
                 padding=12
             ).pack(fill="x")
 
             shown = crop.copy()
             shown.thumbnail((580, 420), Image.Resampling.LANCZOS)
+            display_scale_x = shown.width / crop.width
+            display_scale_y = shown.height / crop.height
+            marker, hits = find_player_arrow(crop)
+            if marker:
+                from PIL import ImageDraw
+                draw = ImageDraw.Draw(shown)
+                mx, my = marker[0] * display_scale_x, marker[1] * display_scale_y
+                radius = max(6, int(9 * display_scale_x))
+                draw.ellipse((mx-radius, my-radius, mx+radius, my+radius),
+                             outline="#39d98a", width=3)
+                draw.line((mx-14, my, mx+14, my), fill="#39d98a", width=2)
+                draw.line((mx, my-14, mx, my+14), fill="#39d98a", width=2)
+
             photo = ImageTk.PhotoImage(shown)
             image_label = tk.Label(crop_win, image=photo, bg="#101d17")
             image_label.image = photo
             image_label.pack(fill="both", expand=True, padx=12, pady=8)
 
+            if marker:
+                result_text = (
+                    f"Стрелка найдена предварительно: X={marker[0]:.1f}, Y={marker[1]:.1f} "
+                    f"в области мини-карты. Пикселей-кандидатов: {hits}. "
+                    "Это координаты внутри изображения, не координаты Тейвата."
+                )
+            else:
+                result_text = (
+                    "Стрелка пока не распознана уверенно. Проверь, что мини-карта видна "
+                    "и персонаж не закрывает её значками интерфейса."
+                )
             ttk.Label(
-                crop_win,
-                text=f"Размер вырезанной области: {crop.width}×{crop.height} пикселей",
-                padding=8
+                crop_win, text=result_text, wraplength=580, padding=8
             ).pack(anchor="w")
             ttk.Button(
                 crop_win, text="Закрыть", command=crop_win.destroy
