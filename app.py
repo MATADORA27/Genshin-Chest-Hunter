@@ -50,7 +50,7 @@ class ChestHunter(tk.Tk):
         self.title("Genshin Chest Hunter — Тейват")
         self.geometry("1180x760")
         self.minsize(980, 640)
-        self.configure(bg="#e8edf4")
+        self.configure(bg="#07110d")
         self.region = tk.StringVar(value="Мондштадт")
         self.subregion = tk.StringVar(value="Все участки")
         self.filter_status = tk.StringVar(value="Все статусы")
@@ -62,15 +62,50 @@ class ChestHunter(tk.Tk):
 
     def _style(self):
         s = ttk.Style(self)
-        try: s.theme_use("clam")
-        except tk.TclError: pass
-        s.configure("Treeview", rowheight=29, font=("Segoe UI", 10), background="#ffffff", fieldbackground="#ffffff")
-        s.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"), background="#25364b", foreground="white")
-        s.configure("TButton", font=("Segoe UI", 10), padding=7)
-        s.configure("Header.TLabel", font=("Segoe UI", 21, "bold"), foreground="#17263a", background="#e8edf4")
-        s.configure("Muted.TLabel", font=("Segoe UI", 10), foreground="#526174", background="#e8edf4")
-        s.configure("Stat.TLabel", font=("Segoe UI", 13, "bold"), foreground="#17263a", background="#ffffff", padding=10)
+        try:
+            s.theme_use("clam")
+        except tk.TclError:
+            pass
 
+        # Dark graphite + emerald palette
+        bg = "#07110d"
+        panel = "#101d17"
+        panel2 = "#16271e"
+        green = "#39d98a"
+        green_dark = "#16734a"
+        text = "#e5f5eb"
+        muted = "#91aa9a"
+        border = "#294536"
+
+        s.configure(".", font=("Segoe UI", 10), background=bg, foreground=text)
+        s.configure("TFrame", background=bg)
+        s.configure("TLabelframe", background=bg, foreground=green, bordercolor=border)
+        s.configure("TLabelframe.Label", background=bg, foreground=green, font=("Segoe UI", 10, "bold"))
+        s.configure("TLabel", background=bg, foreground=text)
+        s.configure("Header.TLabel", font=("Segoe UI", 21, "bold"), foreground=green, background=bg)
+        s.configure("Muted.TLabel", font=("Segoe UI", 10), foreground=muted, background=bg)
+        s.configure("Stat.TLabel", font=("Segoe UI", 13, "bold"), foreground=green, background=panel, padding=10)
+
+        s.configure("TButton", font=("Segoe UI", 10, "bold"), padding=8,
+                    background=panel2, foreground=text, bordercolor=border)
+        s.map("TButton",
+              background=[("active", green_dark), ("pressed", green_dark)],
+              foreground=[("active", "#ffffff"), ("pressed", "#ffffff")])
+
+        s.configure("TEntry", fieldbackground=panel, foreground=text,
+                    insertcolor=green, bordercolor=border)
+        s.configure("TCombobox", fieldbackground=panel, background=panel2,
+                    foreground=text, arrowcolor=green, bordercolor=border)
+        s.map("TCombobox", fieldbackground=[("readonly", panel)],
+              foreground=[("readonly", text)], background=[("active", green_dark)])
+
+        s.configure("Treeview", rowheight=30, font=("Segoe UI", 10),
+                    background=panel, fieldbackground=panel, foreground=text,
+                    bordercolor=border)
+        s.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"),
+                    background=green_dark, foreground="#ffffff", relief="flat")
+        s.map("Treeview", background=[("selected", "#205c3e")],
+              foreground=[("selected", "#ffffff")])
     def _build(self):
         top = ttk.Frame(self, padding=(18, 14))
         top.pack(fill="x")
@@ -127,9 +162,9 @@ class ChestHunter(tk.Tk):
         scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
         scroll.pack(side="right", fill="y")
         self.table.configure(yscrollcommand=scroll.set)
-        self.table.tag_configure("done", foreground="#16803c")
-        self.table.tag_configure("left", foreground="#b45309")
-        self.table.tag_configure("check", foreground="#2563eb")
+        self.table.tag_configure("done", foreground="#55e69a")
+        self.table.tag_configure("left", foreground="#f2bd62")
+        self.table.tag_configure("check", foreground="#79b8ff")
 
         actions = ttk.Frame(self, padding=(18, 4, 18, 14))
         actions.pack(fill="x")
