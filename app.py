@@ -247,6 +247,7 @@ class ChestHunter(tk.Tk):
         ttk.Button(actions, text="Изменить", command=self.edit_chest).pack(side="left", padx=6)
         ttk.Button(actions, text="Отметить собранным", command=self.mark_done).pack(side="left", padx=6)
         ttk.Button(actions, text="Удалить", command=self.delete_chest).pack(side="left", padx=6)
+        ttk.Button(actions, text="Карта сундуков", command=self.open_chest_map).pack(side="left", padx=6)
         ttk.Button(actions, text="Построить порядок обхода", command=self.route_order).pack(side="left", padx=6)
         ttk.Button(actions, text="Импорт CSV", command=self.import_csv).pack(side="right", padx=6)
         ttk.Button(actions, text="Экспорт CSV", command=self.export_csv).pack(side="right", padx=6)
@@ -522,6 +523,158 @@ class ChestHunter(tk.Tk):
         with open(path,"w",encoding="utf-8-sig",newline="") as f:
             w=csv.writer(f);w.writerow(headers);w.writerows(rows)
         messagebox.showinfo("Экспорт",f"Сохранено записей: {len(rows)}")
+
+
+    def open_chest_map(self):
+        """Open a schematic coordinate map for the selected region/area."""
+        con = self.db()
+        query = """SELECT id, name, subregion, chest_type, status, x, y
+                   FROM chests WHERE region=? AND x IS NOT NULL AND y IS NOT NULL"""
+        args = [self.region.get()]
+        if self.subregion.get() != "Все участки":
+            query += " AND subregion=?"
+            args.append(self.subregion.get())
+        query += " ORDER BY id"
+        rows = con.execute(query, args).fetchall()
+        con.close()
+
+        if not rows:
+            messagebox.showinfo(
+                "Карта сундуков",
+                "Для выбранного региона или участка пока нет точек с координатами."
+            )
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Карта сундуков — " + self.region.get())
+        win.geometry("1050x720")
+        win.minsize(720, 500)
+        win.configure(bg="#07110d")
+
+        header = ttk.Frame(win, padding=(12, 10))
+        header.pack(fill="x")
+        ttk.Label(
+            header, text=f"Карта сундуков — {self.region.get()}",
+            font=("Segoe UI", 15, "bold")
+        ).pack(side="left")
+        ttk.Label(
+            header,
+            text=f"Точек на схеме: {len(rows)}  •  Участок: {self.subregion.get()}",
+        ).pack(side="right")
+
+        note = ttk.Label(
+            win,
+            text="Схема по игровым координатам X/Y. Это не спутниковая карта и она не показывает дороги, рельеф или высоту.",
+            wraplength=980
+        )
+        note.pack(anchor="w", padx=14, pady=(0, 6))
+
+        canvas_frame = tk.Frame(win, bg="#07110d", padx=10, pady=4)
+        canvas_frame.pack(fill="both", expand=True)
+        canvas = tk.Canvas(
+            canvas_frame, bg="#0b1812", highlightthickness=1,
+            highlightbackground="#294536"
+        )
+        canvas.pack(fill="both", expand=True)
+
+        details = ttk.Label(
+            win, text="Нажми на точку, чтобы посмотреть сведения о сундуке.",
+            padding=(12, 8)
+        )
+        details.pack(fill="x")
+
+        controls = ttk.Frame(win, padding=(10, 4, 10, 10))
+        controls.pack(fill="x")
+        ttk.Label(controls, text="● Несобранный", foreground="#f06b62").pack(side="left", padx=8)
+        ttk.Label(controls, text="● Собран", foreground="#39d98a").pack(side="left", padx=8)
+        ttk.Label(controls, text="● Проверить", foreground="#79b8ff").pack(side="left", padx=8)
+        selected = {"id": None}
+        point_positions = {}
+
+        def draw_map(_event=None):
+            canvas.delete("all")
+            point_positions.clear()
+            width = max(canvas.winfo_width(), 400)
+            height = max(canvas.winfo_height(), 300)
+            left, top, right, bottom = 65, 30, width - 35, height - 55
+            xs = [float(r[5]) for r in rows]
+            ys = [float(r[6]) for r in rows]
+            min_x, max_x = min(xs), max(xs)
+            min_y, max_y = min(ys), max(ys)
+            span_x = max(max_x - min_x, 1.0)
+            span_y = max(max_y - min_y, 1.0)
+            scale = min((right-left)/span_x, (bottom-top)/span_y)
+            used_w, used_h = span_x*scale, span_y*scale
+            offset_x = left + ((right-left)-used_w)/2
+            offset_y = top + ((bottom-top)-used_h)/2
+
+            # Subtle coordinate grid and axes
+            for i in range(6):
+                gx = left + (right-left)*i/5
+                gy = top + (bottom-top)*i/5
+                canvas.create_line(gx, top, gx, bottom, fill="#1b3528")
+                canvas.create_line(left, gy, right, gy, fill="#1b3528")
+            canvas.create_rectangle(left, top, right, bottom, outline="#31513d")
+            canvas.create_text(left, bottom+22, text=f"X: {min_x:.0f}", fill="#91aa9a", anchor="w")
+            canvas.create_text(right, bottom+22, text=f"X: {max_x:.0f}", fill="#91aa9a", anchor="e")
+            canvas.create_text(left-8, top, text=f"Y: {min_y:.0f}", fill="#91aa9a", anchor="e")
+            canvas.create_text(left-8, bottom, text=f"Y: {max_y:.0f}", fill="#91aa9a", anchor="e")
+
+            for row in rows:
+                cid, name, subregion, chest_type, status, x, y = row
+                px = offset_x + (float(x)-min_x)*scale
+                py = offset_y + (float(y)-min_y)*scale
+                color = "#39d98a" if status == "Собран" else (
+                    "#79b8ff" if status == "Проверить" else "#f06b62"
+                )
+                radius = 6 if selected["id"] == cid else 4
+                if selected["id"] == cid:
+                    canvas.create_oval(px-10, py-10, px+10, py+10,
+                                       outline="#ffffff", width=2)
+                marker = canvas.create_oval(
+                    px-radius, py-radius, px+radius, py+radius,
+                    fill=color, outline="#07110d", width=1,
+                    tags=(f"chest_{cid}",)
+                )
+                canvas.tag_bind(
+                    marker, "<Button-1>",
+                    lambda event, chest_id=cid: select_point(chest_id)
+                )
+                point_positions[cid] = (px, py)
+
+        def select_point(chest_id):
+            row = next((r for r in rows if r[0] == chest_id), None)
+            if not row:
+                return
+            selected["id"] = chest_id
+            details.config(
+                text=f"{row[1]}  |  Участок: {row[2]}  |  Тип: {row[3]}  |  "
+                     f"Статус: {row[4]}  |  Координаты: {row[5]:g}, {row[6]:g}"
+            )
+            draw_map()
+
+        def mark_selected_done():
+            chest_id = selected["id"]
+            if chest_id is None:
+                messagebox.showinfo("Карта сундуков", "Сначала выбери точку на карте.", parent=win)
+                return
+            con = self.db()
+            con.execute("UPDATE chests SET status='Собран' WHERE id=?", (chest_id,))
+            con.commit()
+            con.close()
+            for i, row in enumerate(rows):
+                if row[0] == chest_id:
+                    rows[i] = row[:4] + ("Собран",) + row[5:]
+                    break
+            self.refresh()
+            select_point(chest_id)
+
+        ttk.Button(
+            controls, text="Отметить выбранный собранным",
+            command=mark_selected_done
+        ).pack(side="right")
+        canvas.bind("<Configure>", draw_map)
+        draw_map()
 
     def route_order(self):
         con=self.db()
