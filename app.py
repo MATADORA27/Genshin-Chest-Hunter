@@ -814,7 +814,7 @@ class ChestHunter(tk.Tk):
         threading.Thread(target=load_map_tiles, daemon=True).start()
 
     def open_screen_check(self):
-        """Capture the game screen after a short countdown for visual calibration."""
+        """Capture the selected game monitor and preview the minimap crop."""
         if Image is None or ImageTk is None:
             messagebox.showerror(
                 "Не найден Pillow",
@@ -825,13 +825,13 @@ class ChestHunter(tk.Tk):
 
         win = tk.Toplevel(self)
         win.title("Проверка экрана игры")
-        win.geometry("980x650")
-        win.minsize(720, 480)
+        win.geometry("980x680")
+        win.minsize(720, 520)
         win.configure(bg="#07110d")
 
         status = ttk.Label(
             win,
-            text="Выбери монитор с игрой. Затем нажми «Сделать снимок» и переключись в Genshin Impact.",
+            text="Выбери монитор с игрой. Нажми «Сделать снимок» и переключись в Genshin Impact.",
             wraplength=920,
             padding=12
         )
@@ -847,10 +847,14 @@ class ChestHunter(tk.Tk):
         )
         monitor_box.pack(side="left", padx=8)
 
-        preview = tk.Label(win, bg="#101d17", fg="#e5f5eb", text="Здесь появится снимок экрана")
+        preview = tk.Label(
+            win, bg="#101d17", fg="#e5f5eb",
+            text="Здесь появится снимок экрана"
+        )
         preview.pack(fill="both", expand=True, padx=12, pady=8)
 
         image_ref = {"photo": None}
+        captured = {"screen": None, "minimap": None}
         closed = {"value": False}
 
         def capture():
@@ -872,18 +876,74 @@ class ChestHunter(tk.Tk):
                         shot = shot.crop((mid, 0, shot.width, shot.height))
                     else:
                         shot = shot.crop((0, 0, mid, shot.height))
+
+                # Genshin's minimap is in the upper-left corner. Keep a generous
+                # crop around it for the next visual-localization stage.
                 original_size = shot.size
-                shot.thumbnail((940, 520), Image.Resampling.LANCZOS)
-                photo = ImageTk.PhotoImage(shot)
+                crop_width = min(360, max(220, int(shot.width * 0.19)))
+                crop_height = min(360, max(220, int(shot.height * 0.30)))
+                crop_width = min(crop_width, shot.width)
+                crop_height = min(crop_height, shot.height)
+                minimap_crop = shot.crop((0, 0, crop_width, crop_height))
+
+                captured["screen"] = shot.copy()
+                captured["minimap"] = minimap_crop.copy()
+
+                display = shot.copy()
+                display.thumbnail((940, 500), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(display)
                 image_ref["photo"] = photo
                 preview.configure(image=photo, text="")
                 status.configure(
                     text=f"Снимок получен: {original_size[0]}×{original_size[1]} "
                          f"(весь рабочий стол: {desktop_size[0]}×{desktop_size[1]}). "
-                         "Проверь, что игра и мини-карта видны целиком."
+                         f"Область мини-карты выделена: {crop_width}×{crop_height} px. "
+                         "Нажми «Показать мини-карту», чтобы проверить вырезанную область."
                 )
+                minimap_button.configure(state="normal")
             except Exception as exc:
                 status.configure(text="Не удалось захватить экран: " + str(exc))
+
+        def show_minimap():
+            crop = captured.get("minimap")
+            if crop is None:
+                messagebox.showinfo(
+                    "Мини-карта",
+                    "Сначала сделай снимок игрового экрана.",
+                    parent=win
+                )
+                return
+
+            crop_win = tk.Toplevel(win)
+            crop_win.title("Выделенная область мини-карты")
+            crop_win.geometry("620x520")
+            crop_win.configure(bg="#07110d")
+
+            ttk.Label(
+                crop_win,
+                text=(
+                    "Это область из верхнего левого угла игрового экрана. "
+                    "Она пока включает мини-карту и соседние элементы интерфейса."
+                ),
+                wraplength=580,
+                padding=12
+            ).pack(fill="x")
+
+            shown = crop.copy()
+            shown.thumbnail((580, 420), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(shown)
+            image_label = tk.Label(crop_win, image=photo, bg="#101d17")
+            image_label.image = photo
+            image_label.pack(fill="both", expand=True, padx=12, pady=8)
+
+            ttk.Label(
+                crop_win,
+                text=f"Размер вырезанной области: {crop.width}×{crop.height} пикселей",
+                padding=8
+            ).pack(anchor="w")
+            ttk.Button(
+                crop_win, text="Закрыть", command=crop_win.destroy
+            ).pack(anchor="e", padx=12, pady=10)
 
         def countdown(seconds=3):
             if closed["value"]:
@@ -906,6 +966,11 @@ class ChestHunter(tk.Tk):
             bottom, text="Сделать снимок (3 секунды)",
             command=lambda: countdown(3)
         ).pack(side="left")
+        minimap_button = ttk.Button(
+            bottom, text="Показать мини-карту",
+            command=show_minimap, state="disabled"
+        )
+        minimap_button.pack(side="left", padx=8)
         ttk.Button(bottom, text="Закрыть", command=close_window).pack(side="right")
         win.protocol("WM_DELETE_WINDOW", close_window)
 
