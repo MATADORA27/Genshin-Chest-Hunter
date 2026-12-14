@@ -1173,6 +1173,55 @@ class ChestHunter(tk.Tk):
                 crop_win, text="Закрыть", command=crop_win.destroy
             ).pack(anchor="e", padx=12, pady=10)
 
+        live_state = {"running": False, "after_id": None, "samples": 0, "found": 0}
+
+        def live_tick():
+            if closed["value"] or not live_state["running"]:
+                return
+            capture()
+            minimap = captured.get("minimap")
+            if minimap is not None:
+                marker, pixels, bounds = find_player_arrow(minimap)
+                live_state["samples"] += 1
+                if marker:
+                    live_state["found"] += 1
+                    status.configure(
+                        text=f"ЖИВОЕ СЧИТЫВАНИЕ: стрелка обнаружена "
+                             f"({marker[0]:.1f}, {marker[1]:.1f} px внутри мини-карты); "
+                             f"успешно {live_state['found']} из {live_state['samples']} кадров. "
+                             "Это пока пиксели мини-карты, не мировые координаты."
+                    )
+                else:
+                    status.configure(
+                        text=f"ЖИВОЕ СЧИТЫВАНИЕ: стрелка не распознана в этом кадре. "
+                             f"Успешно {live_state['found']} из {live_state['samples']} кадров. "
+                             "Проверь выбранный монитор и видимость мини-карты."
+                    )
+            live_state["after_id"] = win.after(1400, live_tick)
+
+        def toggle_live_tracking():
+            if not live_state["running"]:
+                live_state.update({"running": True, "samples": 0, "found": 0})
+                live_button.configure(text="Остановить отслеживание")
+                status.configure(
+                    text="Живое считывание включено. Переключись в игру; программа будет "
+                         "проверять мини-карту примерно раз в 1,4 секунды."
+                )
+                live_tick()
+            else:
+                live_state["running"] = False
+                if live_state["after_id"] is not None:
+                    try:
+                        win.after_cancel(live_state["after_id"])
+                    except Exception:
+                        pass
+                    live_state["after_id"] = None
+                live_button.configure(text="Включить живое считывание")
+                status.configure(
+                    text=f"Живое считывание остановлено. Стрелка найдена в "
+                         f"{live_state['found']} из {live_state['samples']} кадров."
+                )
+
         def countdown(seconds=3):
             if closed["value"]:
                 return
@@ -1186,6 +1235,12 @@ class ChestHunter(tk.Tk):
 
         def close_window():
             closed["value"] = True
+            live_state["running"] = False
+            if live_state["after_id"] is not None:
+                try:
+                    win.after_cancel(live_state["after_id"])
+                except Exception:
+                    pass
             win.destroy()
 
         bottom = ttk.Frame(win, padding=10)
@@ -1199,6 +1254,11 @@ class ChestHunter(tk.Tk):
             command=show_minimap, state="disabled"
         )
         minimap_button.pack(side="left", padx=8)
+        live_button = ttk.Button(
+            bottom, text="Включить живое считывание",
+            command=toggle_live_tracking
+        )
+        live_button.pack(side="left", padx=8)
         ttk.Button(bottom, text="Закрыть", command=close_window).pack(side="right")
         win.protocol("WM_DELETE_WINDOW", close_window)
 
