@@ -1,242 +1,328 @@
 import csv
+import json
+import math
 import os
 import sqlite3
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-from datetime import datetime
+from tkinter import ttk, messagebox, filedialog
+import webbrowser
 
 APP_NAME = "Genshin Chest Hunter"
-DB_NAME = "chest_hunter.db"
+DB_DIR = os.path.join(os.getenv("APPDATA") or os.path.expanduser("~"), "GenshinChestHunter")
+DB_PATH = os.path.join(DB_DIR, "chests.sqlite3")
 
-def app_dir():
-    # Keep the database beside the executable (or source file).
-    return os.path.dirname(os.path.abspath(__file__))
+# Regions are separated from the chest database so new regions can be added later.
+REGIONS = {
+    "Мондштадт": ["Город Мондштадт", "Долина Звёздопадов", "Вольфендом", "Винокурня «Рассвет»", "Нагорье ревущих ветров", "Драконий хребет"],
+    "Ли Юэ": ["Гавань Ли Юэ", "Долина Бишуй", "Устье реки Цюнцзи", "Облачное море", "Предместье Лиша", "Разлом"],
+    "Инадзума": ["Остров Наруками", "Каннадзука", "Ясиори", "Ватацуми", "Сэйрай", "Цуруми", "Энканомия"],
+    "Сумеру": ["Лес Авидья", "Долина Ардрави", "Земля Ашаван", "Джунгли Локапал", "Пустыня Колоннад", "Пустыня Хадрамавет", "Гавирех Ладжавард", "Царство Фарахкерт"],
+    "Фонтейн": ["Судебный округ Фонтейна", "Берега Белло", "Район Берилл", "Район Кур-де-Фонтейн", "Море древности"],
+    "Натлан": ["Долина Теквемекан", "Потомки Крон", "Народ Родников", "Клан Цветочного Пера", "Священная гора Теночциток", "Атокпан"],
+    "Нод-Край": ["Нод-Край"],
+}
+CHEST_TYPES = ["Обычный", "Богатый", "Драгоценный", "Роскошный", "Удивительный"]
+STATUSES = ["Не проверен", "Не собран", "Собран", "Проверить"]
 
-class ChestHunter:
-    def __init__(self, root):
-        self.root = root
-        self.root.title(APP_NAME + " — Mondstadt")
-        self.root.geometry("1040x680")
-        self.root.minsize(850, 560)
-        self.db_path = os.path.join(app_dir(), DB_NAME)
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS chests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                area TEXT DEFAULT '',
-                notes TEXT DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'Не проверен',
-                updated TEXT DEFAULT ''
-            )
-        """)
-        self.conn.commit()
-        self.style()
-        self.build_ui()
+def ensure_db():
+    os.makedirs(DB_DIR, exist_ok=True)
+    con = sqlite3.connect(DB_PATH)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS chests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            region TEXT NOT NULL,
+            subregion TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            chest_type TEXT NOT NULL DEFAULT 'Обычный',
+            status TEXT NOT NULL DEFAULT 'Не проверен',
+            x REAL,
+            y REAL,
+            notes TEXT DEFAULT '',
+            source TEXT DEFAULT ''
+        )
+    """)
+    con.commit()
+    con.close()
+
+class ChestHunter(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Genshin Chest Hunter — Тейват")
+        self.geometry("1180x760")
+        self.minsize(980, 640)
+        self.configure(bg="#e8edf4")
+        self.region = tk.StringVar(value="Мондштадт")
+        self.subregion = tk.StringVar(value="Все участки")
+        self.filter_status = tk.StringVar(value="Все статусы")
+        self.filter_type = tk.StringVar(value="Все типы")
+        self.search = tk.StringVar()
+        self._style()
+        self._build()
         self.refresh()
 
-    def style(self):
-        self.root.configure(bg="#111827")
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("Treeview", background="#1f2937", foreground="#f9fafb",
-                        fieldbackground="#1f2937", rowheight=30, borderwidth=0)
-        style.configure("Treeview.Heading", background="#374151", foreground="#ffffff",
-                        font=("Segoe UI", 10, "bold"))
-        style.map("Treeview", background=[("selected", "#2563eb")])
-        style.configure("TButton", font=("Segoe UI", 10), padding=7)
-        style.configure("TLabel", background="#111827", foreground="#f9fafb",
-                        font=("Segoe UI", 10))
-        style.configure("Header.TLabel", font=("Segoe UI", 20, "bold"))
-        style.configure("Sub.TLabel", foreground="#9ca3af")
+    def _style(self):
+        s = ttk.Style(self)
+        try: s.theme_use("clam")
+        except tk.TclError: pass
+        s.configure("Treeview", rowheight=29, font=("Segoe UI", 10), background="#ffffff", fieldbackground="#ffffff")
+        s.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"), background="#25364b", foreground="white")
+        s.configure("TButton", font=("Segoe UI", 10), padding=7)
+        s.configure("Header.TLabel", font=("Segoe UI", 21, "bold"), foreground="#17263a", background="#e8edf4")
+        s.configure("Muted.TLabel", font=("Segoe UI", 10), foreground="#526174", background="#e8edf4")
+        s.configure("Stat.TLabel", font=("Segoe UI", 13, "bold"), foreground="#17263a", background="#ffffff", padding=10)
 
-    def build_ui(self):
-        outer = ttk.Frame(self.root, padding=18)
-        outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="GENSHIN CHEST HUNTER", style="Header.TLabel").pack(anchor="w")
-        ttk.Label(outer, text="Мондштадт • персональный трекер сундуков",
-                  style="Sub.TLabel").pack(anchor="w", pady=(2, 14))
+    def _build(self):
+        top = ttk.Frame(self, padding=(18, 14))
+        top.pack(fill="x")
+        ttk.Label(top, text="GENSHIN CHEST HUNTER", style="Header.TLabel").pack(anchor="w")
+        ttk.Label(top, text="Единая база сундуков Тейвата • отдельный прогресс каждого региона", style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
 
-        stats = ttk.Frame(outer)
-        stats.pack(fill="x", pady=(0, 12))
-        self.total_var = tk.StringVar(value="Всего: 0")
-        self.done_var = tk.StringVar(value="Собрано: 0")
-        self.progress_var = tk.StringVar(value="Прогресс: 0%")
-        for var in (self.total_var, self.done_var, self.progress_var):
-            ttk.Label(stats, textvariable=var, font=("Segoe UI", 11, "bold")).pack(side="left", padx=(0, 24))
+        selector = ttk.LabelFrame(self, text="Регион и участок", padding=10)
+        selector.pack(fill="x", padx=18, pady=(0, 10))
+        ttk.Label(selector, text="Регион:").pack(side="left")
+        self.region_box = ttk.Combobox(selector, textvariable=self.region, values=list(REGIONS), state="readonly", width=18)
+        self.region_box.pack(side="left", padx=(6, 18))
+        self.region_box.bind("<<ComboboxSelected>>", self.on_region)
+        ttk.Label(selector, text="Участок:").pack(side="left")
+        self.sub_box = ttk.Combobox(selector, textvariable=self.subregion, state="readonly", width=28)
+        self.sub_box.pack(side="left", padx=6)
+        self.sub_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Button(selector, text="Открыть карту сообщества", command=self.open_map).pack(side="right")
 
-        toolbar = ttk.Frame(outer)
-        toolbar.pack(fill="x", pady=(0, 10))
-        ttk.Button(toolbar, text="＋ Добавить сундук", command=self.add_chest).pack(side="left")
-        ttk.Button(toolbar, text="Изменить", command=self.edit_chest).pack(side="left", padx=6)
-        ttk.Button(toolbar, text="Отметить собранным", command=self.mark_done).pack(side="left")
-        ttk.Button(toolbar, text="Удалить", command=self.delete_chest).pack(side="left", padx=6)
-        ttk.Button(toolbar, text="Импорт CSV", command=self.import_csv).pack(side="right")
-        ttk.Button(toolbar, text="Экспорт CSV", command=self.export_csv).pack(side="right", padx=6)
+        stats = ttk.Frame(self)
+        stats.pack(fill="x", padx=18, pady=(0, 10))
+        self.stat_total = ttk.Label(stats, text="Всего: 0", style="Stat.TLabel")
+        self.stat_done = ttk.Label(stats, text="Собрано: 0", style="Stat.TLabel")
+        self.stat_left = ttk.Label(stats, text="Осталось: 0", style="Stat.TLabel")
+        self.stat_pct = ttk.Label(stats, text="Прогресс: 0%", style="Stat.TLabel")
+        for w in (self.stat_total, self.stat_done, self.stat_left, self.stat_pct):
+            w.pack(side="left", padx=(0, 8), fill="x", expand=True)
 
-        columns = ("name", "area", "status", "notes")
-        self.tree = ttk.Treeview(outer, columns=columns, show="headings", selectmode="browse")
-        self.tree.heading("name", text="Сундук / ориентир")
-        self.tree.heading("area", text="Район")
-        self.tree.heading("status", text="Статус")
-        self.tree.heading("notes", text="Заметки")
-        self.tree.column("name", width=260)
-        self.tree.column("area", width=180)
-        self.tree.column("status", width=140, anchor="center")
-        self.tree.column("notes", width=360)
-        self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<Double-1>", lambda e: self.edit_chest())
+        filters = ttk.Frame(self, padding=(18, 0, 18, 8))
+        filters.pack(fill="x")
+        ttk.Label(filters, text="Статус:").pack(side="left")
+        status_box = ttk.Combobox(filters, textvariable=self.filter_status, values=["Все статусы"] + STATUSES, state="readonly", width=15)
+        status_box.pack(side="left", padx=5)
+        status_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Label(filters, text="Тип:").pack(side="left", padx=(12, 0))
+        type_box = ttk.Combobox(filters, textvariable=self.filter_type, values=["Все типы"] + CHEST_TYPES, state="readonly", width=15)
+        type_box.pack(side="left", padx=5)
+        type_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Label(filters, text="Поиск:").pack(side="left", padx=(12, 0))
+        search_entry = ttk.Entry(filters, textvariable=self.search, width=24)
+        search_entry.pack(side="left", padx=5)
+        search_entry.bind("<KeyRelease>", lambda e: self.refresh())
 
-        bottom = ttk.Frame(outer)
-        bottom.pack(fill="x", pady=(12, 0))
-        ttk.Label(bottom, text="Подсказка: добавляй найденные точки вручную или загружай свой CSV.",
-                  style="Sub.TLabel").pack(side="left")
-        ttk.Button(bottom, text="Очистить фильтр / обновить", command=self.refresh).pack(side="right")
+        table_frame = ttk.Frame(self, padding=(18, 0, 18, 8))
+        table_frame.pack(fill="both", expand=True)
+        cols = ("id", "name", "subregion", "type", "status", "coords", "notes")
+        self.table = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="browse")
+        headings = {"id":"ID", "name":"Сундук / ориентир", "subregion":"Участок", "type":"Тип", "status":"Статус", "coords":"Координаты карты", "notes":"Заметки"}
+        widths = {"id":55, "name":250, "subregion":180, "type":130, "status":130, "coords":140, "notes":250}
+        for c in cols:
+            self.table.heading(c, text=headings[c])
+            self.table.column(c, width=widths[c], anchor="w")
+        self.table.column("id", anchor="center")
+        self.table.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
+        scroll.pack(side="right", fill="y")
+        self.table.configure(yscrollcommand=scroll.set)
+        self.table.tag_configure("done", foreground="#16803c")
+        self.table.tag_configure("left", foreground="#b45309")
+        self.table.tag_configure("check", foreground="#2563eb")
+
+        actions = ttk.Frame(self, padding=(18, 4, 18, 14))
+        actions.pack(fill="x")
+        ttk.Button(actions, text="+ Добавить точку", command=self.add_chest).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="Изменить", command=self.edit_chest).pack(side="left", padx=6)
+        ttk.Button(actions, text="Отметить собранным", command=self.mark_done).pack(side="left", padx=6)
+        ttk.Button(actions, text="Удалить", command=self.delete_chest).pack(side="left", padx=6)
+        ttk.Button(actions, text="Построить порядок обхода", command=self.route_order).pack(side="left", padx=6)
+        ttk.Button(actions, text="Импорт CSV", command=self.import_csv).pack(side="right", padx=6)
+        ttk.Button(actions, text="Экспорт CSV", command=self.export_csv).pack(side="right", padx=6)
+
+        footer = ttk.Label(self, text="Подсказка: координаты X/Y пока заполняются из проверенного набора данных карты. Не добавляй случайные значения.", style="Muted.TLabel")
+        footer.pack(anchor="w", padx=20, pady=(0, 10))
+
+    def db(self):
+        return sqlite3.connect(DB_PATH)
+
+    def on_region(self, _=None):
+        opts = ["Все участки"] + REGIONS.get(self.region.get(), [])
+        self.sub_box["values"] = opts
+        self.subregion.set("Все участки")
+        self.refresh()
+
+    def open_map(self):
+        # Community map landing page; coordinate ingestion is a separate integration stage.
+        webbrowser.open("https://genshin-impact-map.appsample.com/")
+
+    def rows(self):
+        con = self.db()
+        q = "SELECT id,name,subregion,chest_type,status,x,y,notes FROM chests WHERE region=?"
+        args = [self.region.get()]
+        if self.subregion.get() != "Все участки":
+            q += " AND subregion=?"; args.append(self.subregion.get())
+        if self.filter_status.get() != "Все статусы":
+            q += " AND status=?"; args.append(self.filter_status.get())
+        if self.filter_type.get() != "Все типы":
+            q += " AND chest_type=?"; args.append(self.filter_type.get())
+        if self.search.get().strip():
+            q += " AND (name LIKE ? OR notes LIKE ?)"; term = "%" + self.search.get().strip() + "%"
+            args.extend([term, term])
+        q += " ORDER BY subregion,name"
+        result = con.execute(q, args).fetchall()
+        con.close()
+        return result
 
     def refresh(self):
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        rows = self.conn.execute("SELECT id,name,area,status,notes FROM chests ORDER BY id DESC").fetchall()
-        for row in rows:
-            self.tree.insert("", "end", iid=str(row[0]), values=row[1:])
-        total = len(rows)
-        done = sum(1 for r in rows if r[3] == "Собран")
-        pct = round(done / total * 100) if total else 0
-        self.total_var.set(f"Всего: {total}")
-        self.done_var.set(f"Собрано: {done}")
-        self.progress_var.set(f"Прогресс: {pct}%")
+        if not hasattr(self, "table"): return
+        for item in self.table.get_children(): self.table.delete(item)
+        rows = self.rows()
+        for r in rows:
+            x, y = r[5], r[6]
+            coords = f"{x:g}, {y:g}" if x is not None and y is not None else "не заданы"
+            tag = "done" if r[4] == "Собран" else ("check" if r[4] == "Проверить" else "left")
+            self.table.insert("", "end", values=(r[0],r[1],r[2],r[3],r[4],coords,r[7]), tags=(tag,))
+        con = self.db()
+        total, done = con.execute("SELECT COUNT(*), SUM(CASE WHEN status='Собран' THEN 1 ELSE 0 END) FROM chests WHERE region=?", (self.region.get(),)).fetchone()
+        con.close()
+        done = done or 0
+        left = total - done
+        pct = round(done * 100 / total) if total else 0
+        self.stat_total.config(text=f"Всего: {total}")
+        self.stat_done.config(text=f"Собрано: {done}")
+        self.stat_left.config(text=f"Не собрано/не проверено: {left}")
+        self.stat_pct.config(text=f"Прогресс: {pct}%")
 
     def selected_id(self):
-        sel = self.tree.selection()
-        return int(sel[0]) if sel else None
+        sel = self.table.selection()
+        if not sel:
+            messagebox.showinfo("Выбор сундука", "Сначала выбери сундук в списке.")
+            return None
+        return int(self.table.item(sel[0], "values")[0])
 
-    def chest_dialog(self, title, values=None):
-        values = values or ("", "", "", "Не проверен", "")
-        win = tk.Toplevel(self.root)
-        win.title(title)
-        win.configure(bg="#111827")
-        win.resizable(False, False)
-        win.transient(self.root)
-        win.grab_set()
-        frame = ttk.Frame(win, padding=16)
-        frame.pack(fill="both", expand=True)
-        fields = [("Название / ориентир", values[0]), ("Район", values[1]),
-                  ("Заметки", values[2])]
-        vars_ = []
-        for label, value in fields:
-            ttk.Label(frame, text=label).pack(anchor="w", pady=(7, 2))
-            v = tk.StringVar(value=value)
-            ttk.Entry(frame, textvariable=v, width=48).pack()
-            vars_.append(v)
-        ttk.Label(frame, text="Статус").pack(anchor="w", pady=(7, 2))
-        status = tk.StringVar(value=values[3])
-        ttk.Combobox(frame, textvariable=status, state="readonly",
-                     values=["Не проверен", "Найден", "Собран"], width=45).pack()
-        result = {}
+    def chest_dialog(self, title, initial=None):
+        win = tk.Toplevel(self)
+        win.title(title); win.transient(self); win.grab_set(); win.resizable(False, False)
+        fields = {}
+        labels = [("Название / ориентир","name"),("Участок","subregion"),("Тип сундука","chest_type"),("Статус","status"),("Координата X","x"),("Координата Y","y"),("Заметки","notes"),("Источник данных","source")]
+        for i,(label,key) in enumerate(labels):
+            ttk.Label(win,text=label).grid(row=i,column=0,sticky="w",padx=10,pady=5)
+            if key == "subregion":
+                w=ttk.Combobox(win,values=REGIONS[self.region.get()],state="readonly",width=34)
+            elif key == "chest_type":
+                w=ttk.Combobox(win,values=CHEST_TYPES,state="readonly",width=34)
+            elif key == "status":
+                w=ttk.Combobox(win,values=STATUSES,state="readonly",width=34)
+            else:
+                w=ttk.Entry(win,width=37)
+            w.grid(row=i,column=1,padx=10,pady=5)
+            default = {"name":"","subregion":self.subregion.get() if self.subregion.get()!="Все участки" else REGIONS[self.region.get()][0],"chest_type":"Обычный","status":"Не проверен","x":"","y":"","notes":"","source":""}
+            val = initial.get(key) if initial else default[key]
+            if isinstance(w, ttk.Combobox): w.set(val or default[key])
+            else: w.insert(0, "" if val is None else str(val))
+            fields[key]=w
+        result={}
         def save():
-            name = vars_[0].get().strip()
-            if not name:
-                messagebox.showwarning(APP_NAME, "Укажи название или ориентир.", parent=win)
-                return
-            result["data"] = (name, vars_[1].get().strip(), vars_[2].get().strip(),
-                              status.get(), datetime.now().isoformat(timespec="seconds"))
+            for key,w in fields.items():
+                result[key]=w.get().strip()
+            if not result["name"]:
+                messagebox.showerror("Ошибка","Укажи название или ориентир.",parent=win); return
+            for key in ("x","y"):
+                if result[key]:
+                    try: result[key]=float(result[key].replace(",","."))
+                    except ValueError:
+                        messagebox.showerror("Ошибка",f"Координата {key.upper()} должна быть числом.",parent=win); return
+                else: result[key]=None
             win.destroy()
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=(14, 0))
-        ttk.Button(buttons, text="Сохранить", command=save).pack(side="right")
-        ttk.Button(buttons, text="Отмена", command=win.destroy).pack(side="right", padx=6)
-        self.root.wait_window(win)
-        return result.get("data")
+        btn=ttk.Button(win,text="Сохранить",command=save)
+        btn.grid(row=len(labels),column=1,sticky="e",padx=10,pady=12)
+        self.wait_window(win)
+        return result if result else None
 
     def add_chest(self):
-        data = self.chest_dialog("Добавить сундук")
-        if data:
-            self.conn.execute("INSERT INTO chests(name,area,notes,status,updated) VALUES(?,?,?,?,?)", data)
-            self.conn.commit()
-            self.refresh()
+        data=self.chest_dialog("Добавить точку")
+        if not data: return
+        con=self.db()
+        con.execute("INSERT INTO chests(region,subregion,name,chest_type,status,x,y,notes,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (self.region.get(),data["subregion"],data["name"],data["chest_type"],data["status"],data["x"],data["y"],data["notes"],data["source"]))
+        con.commit(); con.close(); self.refresh()
 
     def edit_chest(self):
-        cid = self.selected_id()
-        if cid is None:
-            messagebox.showinfo(APP_NAME, "Сначала выбери сундук.")
-            return
-        row = self.conn.execute("SELECT name,area,notes,status,updated FROM chests WHERE id=?", (cid,)).fetchone()
-        data = self.chest_dialog("Изменить сундук", row)
-        if data:
-            self.conn.execute("UPDATE chests SET name=?,area=?,notes=?,status=?,updated=? WHERE id=?", (*data, cid))
-            self.conn.commit()
-            self.refresh()
+        cid=self.selected_id()
+        if cid is None: return
+        con=self.db(); row=con.execute("SELECT name,subregion,chest_type,status,x,y,notes,source FROM chests WHERE id=?",(cid,)).fetchone(); con.close()
+        keys=["name","subregion","chest_type","status","x","y","notes","source"]
+        data=self.chest_dialog("Изменить точку",dict(zip(keys,row)))
+        if not data:return
+        con=self.db(); con.execute("UPDATE chests SET subregion=?,name=?,chest_type=?,status=?,x=?,y=?,notes=?,source=? WHERE id=?",
+            (data["subregion"],data["name"],data["chest_type"],data["status"],data["x"],data["y"],data["notes"],data["source"],cid))
+        con.commit(); con.close(); self.refresh()
 
     def mark_done(self):
-        cid = self.selected_id()
-        if cid is None:
-            messagebox.showinfo(APP_NAME, "Сначала выбери сундук.")
-            return
-        self.conn.execute("UPDATE chests SET status='Собран', updated=? WHERE id=?",
-                          (datetime.now().isoformat(timespec="seconds"), cid))
-        self.conn.commit()
-        self.refresh()
+        cid=self.selected_id()
+        if cid is None:return
+        con=self.db(); con.execute("UPDATE chests SET status='Собран' WHERE id=?",(cid,)); con.commit(); con.close(); self.refresh()
 
     def delete_chest(self):
-        cid = self.selected_id()
-        if cid is None:
-            messagebox.showinfo(APP_NAME, "Сначала выбери сундук.")
-            return
-        if messagebox.askyesno(APP_NAME, "Удалить выбранную запись?"):
-            self.conn.execute("DELETE FROM chests WHERE id=?", (cid,))
-            self.conn.commit()
-            self.refresh()
+        cid=self.selected_id()
+        if cid is None:return
+        if messagebox.askyesno("Удалить точку","Удалить выбранную запись?"):
+            con=self.db(); con.execute("DELETE FROM chests WHERE id=?",(cid,)); con.commit(); con.close(); self.refresh()
 
     def import_csv(self):
-        path = filedialog.askopenfilename(filetypes=[("CSV", "*.csv")])
-        if not path:
-            return
-        count = 0
+        path=filedialog.askopenfilename(filetypes=[("CSV","*.csv")])
+        if not path:return
+        count=0
         try:
-            with open(path, "r", encoding="utf-8-sig", newline="") as f:
-                reader = csv.DictReader(f)
+            with open(path,"r",encoding="utf-8-sig",newline="") as f:
+                reader=csv.DictReader(f)
+                required={"region","subregion","name","chest_type","status"}
+                if not required.issubset(set(reader.fieldnames or [])):
+                    raise ValueError("В CSV не хватает обязательных колонок: "+", ".join(sorted(required)))
+                con=self.db()
                 for r in reader:
-                    name = (r.get("name") or r.get("Название") or "").strip()
-                    if not name:
-                        continue
-                    area = (r.get("area") or r.get("Район") or "").strip()
-                    notes = (r.get("notes") or r.get("Заметки") or "").strip()
-                    status = (r.get("status") or r.get("Статус") or "Не проверен").strip()
-                    if status not in ("Не проверен", "Найден", "Собран"):
-                        status = "Не проверен"
-                    self.conn.execute("INSERT INTO chests(name,area,notes,status,updated) VALUES(?,?,?,?,?)",
-                                      (name, area, notes, status, datetime.now().isoformat(timespec="seconds")))
-                    count += 1
-            self.conn.commit()
-            self.refresh()
-            messagebox.showinfo(APP_NAME, f"Импортировано записей: {count}")
-        except Exception as e:
-            messagebox.showerror(APP_NAME, f"Не удалось импортировать CSV:\n{e}")
+                    region=r.get("region","").strip()
+                    if region not in REGIONS: continue
+                    x=float(r["x"]) if r.get("x","").strip() else None
+                    y=float(r["y"]) if r.get("y","").strip() else None
+                    con.execute("INSERT INTO chests(region,subregion,name,chest_type,status,x,y,notes,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (region,r.get("subregion",""),r.get("name",""),r.get("chest_type","Обычный"),r.get("status","Не проверен"),x,y,r.get("notes",""),r.get("source","")))
+                    count+=1
+                con.commit();con.close()
+            self.refresh();messagebox.showinfo("Импорт завершён",f"Добавлено записей: {count}")
+        except Exception as e: messagebox.showerror("Ошибка импорта",str(e))
 
     def export_csv(self):
-        path = filedialog.asksaveasfilename(defaultextension=".csv",
-                    filetypes=[("CSV", "*.csv")], initialfile="mondstadt_chests.csv")
-        if not path:
-            return
-        rows = self.conn.execute("SELECT name,area,notes,status,updated FROM chests ORDER BY id").fetchall()
-        try:
-            with open(path, "w", encoding="utf-8-sig", newline="") as f:
-                w = csv.writer(f)
-                w.writerow(["name", "area", "notes", "status", "updated"])
-                w.writerows(rows)
-            messagebox.showinfo(APP_NAME, "Экспорт завершён.")
-        except Exception as e:
-            messagebox.showerror(APP_NAME, f"Не удалось сохранить CSV:\n{e}")
+        path=filedialog.asksaveasfilename(defaultextension=".csv",filetypes=[("CSV","*.csv")],initialfile=f"{self.region.get()}_chests.csv")
+        if not path:return
+        con=self.db()
+        rows=con.execute("SELECT region,subregion,name,chest_type,status,x,y,notes,source FROM chests WHERE region=?",(self.region.get(),)).fetchall()
+        con.close()
+        headers=["region","subregion","name","chest_type","status","x","y","notes","source"]
+        with open(path,"w",encoding="utf-8-sig",newline="") as f:
+            w=csv.writer(f);w.writerow(headers);w.writerows(rows)
+        messagebox.showinfo("Экспорт",f"Сохранено записей: {len(rows)}")
 
-    def close(self):
-        self.conn.close()
-        self.root.destroy()
+    def route_order(self):
+        con=self.db()
+        rows=con.execute("SELECT id,name,subregion,x,y FROM chests WHERE region=? AND status!='Собран' AND x IS NOT NULL AND y IS NOT NULL",(self.region.get(),)).fetchall()
+        con.close()
+        if not rows:
+            messagebox.showinfo("Маршрут","Пока нет непроверенных точек с координатами X/Y. Сначала импортируй проверенный CSV с координатами.")
+            return
+        # Simple nearest-neighbour ordering in the supplied map coordinate system.
+        remaining=list(rows); current=(0.0,0.0); ordered=[]
+        while remaining:
+            idx=min(range(len(remaining)),key=lambda i:(remaining[i][3]-current[0])**2+(remaining[i][4]-current[1])**2)
+            item=remaining.pop(idx);ordered.append(item);current=(item[3],item[4])
+        win=tk.Toplevel(self);win.title("Порядок обхода — "+self.region.get());win.geometry("650x500")
+        ttk.Label(win,text="Черновой порядок по близости точек (не учитывает рельеф и вертикальность мира).",wraplength=610).pack(anchor="w",padx=12,pady=10)
+        box=tk.Listbox(win,font=("Segoe UI",10));box.pack(fill="both",expand=True,padx=12,pady=8)
+        for i,r in enumerate(ordered,1):box.insert("end",f"{i}. {r[1]} — {r[2]}  [{r[3]:g}, {r[4]:g}]")
+        ttk.Button(win,text="Закрыть",command=win.destroy).pack(anchor="e",padx=12,pady=10)
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    app = ChestHunter(root)
-    root.protocol("WM_DELETE_WINDOW", app.close)
-    root.mainloop()
+    ensure_db()
+    ChestHunter().mainloop()
