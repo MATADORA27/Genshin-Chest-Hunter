@@ -767,11 +767,13 @@ class ChestHunter(tk.Tk):
         def toggle_player_placement():
             state["placing_player"] = not state["placing_player"]
             if state["placing_player"]:
+                canvas.configure(cursor="crosshair")
                 note.configure(
-                    text="РЕЖИМ УСТАНОВКИ: щёлкни ЛЕВОЙ кнопкой по месту, где стоит персонаж на карте. "
-                         "ПКМ + перетаскивание двигает карту; колёсико меняет масштаб."
+                    text="РЕЖИМ УСТАНОВКИ: щёлкни ЛЕВОЙ кнопкой по самой карте в месте персонажа. "
+                         "После клика появится зелёная точка и координаты."
                 )
             else:
+                canvas.configure(cursor="")
                 note.configure(
                     text="Настоящая подложка официальной интерактивной карты. Перетаскивай карту мышью; колёсико меняет масштаб."
                 )
@@ -787,13 +789,21 @@ class ChestHunter(tk.Tk):
             draw_map()
 
         def set_player_position_from_click(event):
-            if not state["placing_player"] or not state["transform"]:
-                return
+            if not state["placing_player"]:
+                return "break"
+            if not state["transform"]:
+                note.configure(text="Карта ещё загружается. Подожди появления подложки и попробуй снова.")
+                return "break"
             tr = state["transform"]
-            local_x = (event.x - tr["ox"]) / tr["display_scale"] + tr["tx0"] * 256
-            local_y = (event.y - tr["oy"]) / tr["display_scale"] + tr["ty0"] * 256
+            # Use canvas coordinates explicitly; this remains correct if the
+            # canvas later gains a scrollregion or the window is resized.
+            click_x = canvas.canvasx(event.x)
+            click_y = canvas.canvasy(event.y)
+            local_x = (click_x - tr["ox"]) / tr["display_scale"] + tr["tx0"] * 256
+            local_y = (click_y - tr["oy"]) / tr["display_scale"] + tr["ty0"] * 256
             if not (0 <= local_x <= tr["base_width"] and 0 <= local_y <= tr["base_height"]):
-                return
+                note.configure(text="Щёлкни по самой карте, а не за её пределами. Режим установки остаётся включён.")
+                return "break"
             world_x = local_x / tr["map_scale"] - tr["origin_x"]
             world_y = local_y / tr["map_scale"] - tr["origin_y"]
             state["player_position"] = (world_x, world_y)
@@ -808,10 +818,11 @@ class ChestHunter(tk.Tk):
             con.close()
             note.configure(
                 text=f"ЗЕЛЁНЫЙ МАРКЕР УСТАНОВЛЕН: X={world_x:.1f}, Y={world_y:.1f}. "
-                     "Положение сохранено для этого региона. Это ручная контрольная точка; "
-                     "автоматическое отслеживание ещё не включено."
+                     "Положение сохранено для этого региона."
             )
+            canvas.configure(cursor="")
             draw_map()
+            return "break"
 
         def build_map_route():
             # This is a geometric draft only; it does not account for cliffs, paths,
@@ -872,8 +883,7 @@ class ChestHunter(tk.Tk):
             # Handle both blank-map clicks and clicks directly on a chest marker.
             # Item-level bindings fire before the canvas widget binding in Tk.
             if state["placing_player"]:
-                set_player_position_from_click(event)
-                return "break"
+                return set_player_position_from_click(event)
             if chest_id is not None:
                 select_point(chest_id)
                 return "break"
