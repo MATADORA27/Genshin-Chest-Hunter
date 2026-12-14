@@ -755,7 +755,13 @@ class ChestHunter(tk.Tk):
                 item = canvas.create_oval(mx-radius, my-radius, mx+radius, my+radius,
                                           fill=color, outline="#07110d", width=1,
                                           tags=(f"chest_{cid}",))
-                canvas.tag_bind(item, "<Button-1>", lambda event, chest_id=cid: select_point(chest_id))
+                # Route clicks through one handler. In placement mode, clicking a
+                # chest marker must place the player anchor rather than selecting
+                # the chest and redrawing the canvas before the canvas-level event.
+                canvas.tag_bind(
+                    item, "<Button-1>",
+                    lambda event, chest_id=cid: handle_map_click(event, chest_id)
+                )
                 point_items[cid] = item
 
         def toggle_player_placement():
@@ -801,12 +807,13 @@ class ChestHunter(tk.Tk):
             con.commit()
             con.close()
             note.configure(
-                text=f"Положение персонажа сохранено: X={world_x:.1f}, Y={world_y:.1f}. "
-                     "Это ручная контрольная точка; автоматическое отслеживание ещё не включено."
+                text=f"ЗЕЛЁНЫЙ МАРКЕР УСТАНОВЛЕН: X={world_x:.1f}, Y={world_y:.1f}. "
+                     "Положение сохранено для этого региона. Это ручная контрольная точка; "
+                     "автоматическое отслеживание ещё не включено."
             )
             draw_map()
 
-        canvas.bind("<Button-1>", set_player_position_from_click)
+        canvas.bind("<Button-1>", handle_map_click)
 
         def build_map_route():
             # This is a geometric draft only; it does not account for cliffs, paths,
@@ -862,6 +869,16 @@ class ChestHunter(tk.Tk):
             state["selected"] = chest_id
             details.config(text=f"{row[1]}  |  Участок: {row[2]}  |  Тип: {row[3]}  |  Статус: {row[4]}  |  Координаты: {row[5]:g}, {row[6]:g}")
             draw_map()
+
+        def handle_map_click(event, chest_id=None):
+            # Handle both blank-map clicks and clicks directly on a chest marker.
+            # Item-level bindings fire before the canvas widget binding in Tk.
+            if state["placing_player"]:
+                set_player_position_from_click(event)
+                return "break"
+            if chest_id is not None:
+                select_point(chest_id)
+                return "break"
 
         def mark_selected_done():
             chest_id = state["selected"]
