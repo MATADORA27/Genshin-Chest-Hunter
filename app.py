@@ -609,6 +609,7 @@ class ChestHunter(tk.Tk):
         ttk.Button(controls, text="Построить маршрут", command=lambda: build_map_route()).pack(side="right", padx=(6, 0))
         ttk.Button(controls, text="Отметить выбранный собранным", command=lambda: mark_selected_done()).pack(side="right")
         ttk.Button(controls, text="Указать положение персонажа", command=lambda: toggle_player_placement()).pack(side="left", padx=(8, 0))
+        ttk.Button(controls, text="Живое отслеживание", command=lambda: open_live_tracking()).pack(side="left", padx=(6, 0))
         ttk.Button(controls, text="Сбросить положение", command=lambda: clear_player_position()).pack(side="left", padx=(6, 0))
 
         con = self.db()
@@ -621,7 +622,8 @@ class ChestHunter(tk.Tk):
                  "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0, "drag": None, "ready": False,
                  "route": [], "route_visible": False,
                  "player_position": tuple(saved_position) if saved_position else None,
-                 "placing_player": False, "transform": None}
+                 "placing_player": False, "transform": None,
+                 "live_tracking": False, "live_after_id": None}
         point_items = {}
         tile_cache_dir = os.path.join(DB_DIR, "map_tiles")
         os.makedirs(tile_cache_dir, exist_ok=True)
@@ -766,6 +768,170 @@ class ChestHunter(tk.Tk):
                 )
                 point_items[cid] = item
 
+
+        def open_live_tracking():
+            if state["player_position"] is None:
+                messagebox.showinfo(
+                    "Живое отслеживание",
+                    "Сначала установи зелёный маркер кнопкой «Указать положение персонажа».",
+                    parent=win
+                )
+                return
+            panel = tk.Toplevel(win)
+            panel.title("Живое отслеживание персонажа")
+            panel.geometry("520x310")
+            panel.configure(bg="#07110d")
+            panel.transient(win)
+
+            ttk.Label(
+                panel,
+                text="Отслеживание движения по мини-карте",
+                font=("Segoe UI", 12, "bold"), padding=10
+            ).pack(anchor="w")
+            ttk.Label(
+                panel,
+                text=("Программа будет сравнивать кадры мини-карты и оценивать, "
+                      "как смещается местность относительно стрелки. Это экспериментальная "
+                      "оценка: масштаб нужно будет откалибровать, а телепорты/повороты камеры "
+                      "могут давать скачки."),
+                wraplength=480, padding=(10, 2)
+            ).pack(anchor="w")
+
+            row = ttk.Frame(panel, padding=10)
+            row.pack(fill="x")
+            ttk.Label(row, text="Монитор:").pack(side="left")
+            monitor = tk.StringVar(value="Правый монитор (игра)")
+            ttk.Combobox(
+                row, textvariable=monitor, state="readonly", width=25,
+                values=["Правый монитор (игра)", "Левый монитор", "Весь рабочий стол"]
+            ).pack(side="left", padx=8)
+
+            scale_row = ttk.Frame(panel, padding=(10, 0, 10, 6))
+            scale_row.pack(fill="x")
+            ttk.Label(scale_row, text="Мировых единиц на пиксель мини-карты:").pack(side="left")
+            scale_var = tk.StringVar(value="1.0")
+            ttk.Entry(scale_row, textvariable=scale_var, width=9).pack(side="left", padx=8)
+
+            status_var = tk.StringVar(value="Готово. Персонаж должен стоять на месте для первого кадра.")
+            ttk.Label(panel, textvariable=status_var, wraplength=480, padding=10).pack(fill="x")
+
+            runtime = {"active": False, "previous": None, "good": 0, "bad": 0,
+                       "last_shift": (0.0, 0.0), "accum_x": 0.0, "accum_y": 0.0}
+
+            def grab_minimap():
+                from PIL import ImageGrab
+                shot = ImageGrab.grab(all_screens=True)
+                mode = monitor.get()
+                if mode in ("Правый монитор (игра)", "Левый монитор"):
+                    mid = shot.width // 2
+                    shot = shot.crop((mid, 0, shot.width, shot.height)) if mode == "Правый монитор (игра)" else shot.crop((0, 0, mid, shot.height))
+                if shot.width >= 1600 and shot.height >= 900:
+                    left, top = int(shot.width*.015), int(shot.height*.035)
+                    right, bottom = int(shot.width*.155), int(shot.height*.285)
+                    crop = shot.crop((left, top, right, bottom))
+                else:
+                    cw = min(360, max(220, int(shot.width*.19)))
+                    ch = min(360, max(220, int(shot.height*.30)))
+                    crop = shot.crop((0, 0, min(cw, shot.width), min(ch, shot.height)))
+                return crop
+
+            def make_track_frame(image):
+                import cv2
+                import numpy as np
+                rgb = np.asarray(image.convert("RGB"))
+                gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                h, w = gray.shape
+                # Focus on the central terrain circle, excluding UI at crop edges
+                # and the player arrow at the very center.
+                mask = np.zeros((h, w), dtype=np.uint8)
+                cv2.circle(mask, (int(w*.52), int(h*.40)), int(min(w,h)*.39), 255, -1)
+                cv2.circle(mask, (int(w*.52), int(h*.40)), max(7, int(min(w,h)*.055)), 0, -1)
+                gray = cv2.GaussianBlur(gray, (5,5), 0)
+                gray = cv2.resize(gray, (256,256), interpolation=cv2.INTER_AREA)
+                mask = cv2.resize(mask, (256,256), interpolation=cv2.INTER_NEAREST)
+                gray = cv2.bitwise_and(gray, gray, mask=mask)
+                return gray.astype("float32")
+
+            def tracking_tick():
+                if not runtime["active"] or not panel.winfo_exists():
+                    return
+                try:
+                    import cv2
+                    current = make_track_frame(grab_minimap())
+                    if runtime["previous"] is None:
+                        runtime["previous"] = current
+                        status_var.set("Первый кадр получен. Иди персонажем по земле, не открывая карту и меню.")
+                    else:
+                        window_fn = cv2.createHanningWindow((256,256), cv2.CV_32F)
+                        (sx, sy), response = cv2.phaseCorrelate(runtime["previous"], current, window_fn)
+                        runtime["previous"] = current
+                        if response >= 0.08 and abs(sx) < 18 and abs(sy) < 18:
+                            runtime["good"] += 1
+                            # Terrain shifts opposite to player movement on the minimap.
+                            dx = -float(sx) * float(scale_var.get().replace(",", "."))
+                            dy = -float(sy) * float(scale_var.get().replace(",", "."))
+                            runtime["accum_x"] += dx
+                            runtime["accum_y"] += dy
+                            px, py = state["player_position"]
+                            state["player_position"] = (px + dx, py + dy)
+                            con = self.db()
+                            con.execute(
+                                "INSERT INTO player_position(region, x, y, updated_at) VALUES(?,?,?,CURRENT_TIMESTAMP) "
+                                "ON CONFLICT(region) DO UPDATE SET x=excluded.x, y=excluded.y, updated_at=CURRENT_TIMESTAMP",
+                                (self.region.get(), px + dx, py + dy)
+                            )
+                            con.commit()
+                            con.close()
+                            draw_map()
+                            status_var.set(
+                                f"Отслеживание работает: принято кадров {runtime['good']}; "
+                                f"последнее смещение {dx:+.1f}, {dy:+.1f}; "
+                                f"накоплено {runtime['accum_x']:+.1f}, {runtime['accum_y']:+.1f}. "
+                                "Масштаб пока предварительный."
+                            )
+                        else:
+                            runtime["bad"] += 1
+                            status_var.set(
+                                f"Кадр не принят (качество {response:.2f}). Успешно: {runtime['good']}, "
+                                f"пропущено: {runtime['bad']}. Не делай резких поворотов и не открывай меню."
+                            )
+                except Exception as exc:
+                    runtime["active"] = False
+                    state["live_tracking"] = False
+                    status_var.set("Ошибка отслеживания: " + str(exc))
+                    start_button.configure(text="Начать отслеживание")
+                    return
+                state["live_after_id"] = panel.after(700, tracking_tick)
+
+            def toggle_tracking():
+                if not runtime["active"]:
+                    try:
+                        scale = float(scale_var.get().replace(",", "."))
+                        if not (0.05 <= scale <= 20):
+                            raise ValueError
+                    except ValueError:
+                        messagebox.showerror("Масштаб", "Введи число от 0,05 до 20.", parent=panel)
+                        return
+                    runtime["active"] = True
+                    state["live_tracking"] = True
+                    runtime["previous"] = None
+                    start_button.configure(text="Остановить отслеживание")
+                    tracking_tick()
+                else:
+                    runtime["active"] = False
+                    state["live_tracking"] = False
+                    if state.get("live_after_id"):
+                        try:
+                            panel.after_cancel(state["live_after_id"])
+                        except Exception:
+                            pass
+                    start_button.configure(text="Начать отслеживание")
+                    status_var.set("Отслеживание остановлено. Последняя позиция сохранена.")
+
+            start_button = ttk.Button(panel, text="Начать отслеживание", command=toggle_tracking)
+            start_button.pack(side="left", padx=10, pady=10)
+            ttk.Button(panel, text="Закрыть", command=lambda: (toggle_tracking() if runtime["active"] else None, panel.destroy())).pack(side="right", padx=10, pady=10)
+
         def toggle_player_placement():
             state["placing_player"] = not state["placing_player"]
             if state["placing_player"]:
@@ -833,7 +999,7 @@ class ChestHunter(tk.Tk):
             con.close()
             note.configure(
                 text=f"ЗЕЛЁНЫЙ МАРКЕР УСТАНОВЛЕН: X={world_x:.1f}, Y={world_y:.1f}. "
-                     "Координаты сохранены для региона {self.region.get()}."
+                     f"Координаты сохранены для региона {self.region.get()}."
             )
             canvas.configure(cursor="")
             draw_map()
