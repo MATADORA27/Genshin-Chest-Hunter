@@ -247,17 +247,24 @@ class ChestHunter(tk.Tk):
         self.table.tag_configure("left", foreground="#f2bd62")
         self.table.tag_configure("check", foreground="#79b8ff")
 
-        actions = ttk.Frame(self, padding=(18, 4, 18, 14))
+        # Two action rows prevent controls from being clipped on narrower screens.
+        actions = ttk.Frame(self, padding=(18, 4, 18, 8))
         actions.pack(fill="x")
-        ttk.Button(actions, text="+ Добавить точку", command=self.add_chest).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="Изменить", command=self.edit_chest).pack(side="left", padx=6)
-        ttk.Button(actions, text="Отметить собранным", command=self.mark_done).pack(side="left", padx=6)
-        ttk.Button(actions, text="Удалить", command=self.delete_chest).pack(side="left", padx=6)
-        ttk.Button(actions, text="Карта сундуков", command=self.open_chest_map).pack(side="left", padx=6)
-        ttk.Button(actions, text="Проверка экрана", command=self.open_screen_check).pack(side="left", padx=6)
-        ttk.Button(actions, text="Построить порядок обхода", command=self.route_order).pack(side="left", padx=6)
-        ttk.Button(actions, text="Импорт CSV", command=self.import_csv).pack(side="right", padx=6)
-        ttk.Button(actions, text="Экспорт CSV", command=self.export_csv).pack(side="right", padx=6)
+        actions_top = ttk.Frame(actions)
+        actions_top.pack(fill="x", pady=(0, 5))
+        actions_bottom = ttk.Frame(actions)
+        actions_bottom.pack(fill="x")
+
+        ttk.Button(actions_top, text="+ Добавить точку", command=self.add_chest).pack(side="left", padx=(0, 6))
+        ttk.Button(actions_top, text="Изменить", command=self.edit_chest).pack(side="left", padx=6)
+        ttk.Button(actions_top, text="Отметить собранным", command=self.mark_done).pack(side="left", padx=6)
+        ttk.Button(actions_top, text="Удалить", command=self.delete_chest).pack(side="left", padx=6)
+        ttk.Button(actions_top, text="Карта сундуков", command=self.open_chest_map).pack(side="left", padx=6)
+        ttk.Button(actions_top, text="Проверка экрана", command=self.open_screen_check).pack(side="left", padx=6)
+
+        ttk.Button(actions_bottom, text="Построить порядок обхода", command=self.route_order).pack(side="left", padx=(0, 6))
+        ttk.Button(actions_bottom, text="Экспорт CSV", command=self.export_csv).pack(side="right", padx=6)
+        ttk.Button(actions_bottom, text="Импорт CSV", command=self.import_csv).pack(side="right", padx=6)
 
         footer = ttk.Label(self, text="Источник координат: снимок официальной интерактивной карты HoYoverse. Импортируй базу кнопкой «Загрузить базу карты».", style="Muted.TLabel")
         footer.pack(anchor="w", padx=20, pady=(0, 10))
@@ -824,11 +831,21 @@ class ChestHunter(tk.Tk):
 
         status = ttk.Label(
             win,
-            text="Нажми «Сделать снимок», затем за 3 секунды переключись в Genshin Impact.",
+            text="Выбери монитор с игрой. Затем нажми «Сделать снимок» и переключись в Genshin Impact.",
             wraplength=920,
             padding=12
         )
         status.pack(fill="x")
+
+        monitor_bar = ttk.Frame(win, padding=(12, 0, 12, 4))
+        monitor_bar.pack(fill="x")
+        ttk.Label(monitor_bar, text="Что захватывать:").pack(side="left")
+        capture_mode = tk.StringVar(value="Правый монитор (игра)")
+        monitor_box = ttk.Combobox(
+            monitor_bar, textvariable=capture_mode, state="readonly", width=30,
+            values=["Правый монитор (игра)", "Левый монитор", "Весь рабочий стол"]
+        )
+        monitor_box.pack(side="left", padx=8)
 
         preview = tk.Label(win, bg="#101d17", fg="#e5f5eb", text="Здесь появится снимок экрана")
         preview.pack(fill="both", expand=True, padx=12, pady=8)
@@ -842,14 +859,28 @@ class ChestHunter(tk.Tk):
             try:
                 from PIL import ImageGrab
                 shot = ImageGrab.grab(all_screens=True)
+                desktop_size = shot.size
+                mode = capture_mode.get()
+                if mode in ("Правый монитор (игра)", "Левый монитор"):
+                    if shot.width < 2 or shot.width % 2:
+                        raise RuntimeError(
+                            "Не удалось разделить рабочий стол на два одинаковых монитора. "
+                            "Выбери «Весь рабочий стол» или проверь расположение экранов."
+                        )
+                    mid = shot.width // 2
+                    if mode == "Правый монитор (игра)":
+                        shot = shot.crop((mid, 0, shot.width, shot.height))
+                    else:
+                        shot = shot.crop((0, 0, mid, shot.height))
                 original_size = shot.size
                 shot.thumbnail((940, 520), Image.Resampling.LANCZOS)
                 photo = ImageTk.PhotoImage(shot)
                 image_ref["photo"] = photo
                 preview.configure(image=photo, text="")
                 status.configure(
-                    text=f"Снимок получен: {original_size[0]}×{original_size[1]}. "
-                         "Проверь, что игра видна целиком и мини-карта не обрезана."
+                    text=f"Снимок получен: {original_size[0]}×{original_size[1]} "
+                         f"(весь рабочий стол: {desktop_size[0]}×{desktop_size[1]}). "
+                         "Проверь, что игра и мини-карта видны целиком."
                 )
             except Exception as exc:
                 status.configure(text="Не удалось захватить экран: " + str(exc))
