@@ -9,6 +9,12 @@ import webbrowser
 import threading
 import urllib.request
 
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = None
+    ImageTk = None
+
 APP_NAME = "Genshin Chest Hunter"
 DB_DIR = os.path.join(os.getenv("APPDATA") or os.path.expanduser("~"), "GenshinChestHunter")
 DB_PATH = os.path.join(DB_DIR, "chests.sqlite3")
@@ -526,7 +532,15 @@ class ChestHunter(tk.Tk):
 
 
     def open_chest_map(self):
-        """Open a schematic coordinate map for the selected region/area."""
+        """Show chest markers over official Teyvat map tiles (Mondstadt supported)."""
+        if Image is None:
+            messagebox.showerror(
+                "Не найден Pillow",
+                "Для отображения настоящей карты нужен пакет Pillow.\n"
+                "Добавь Pillow из requirements.txt в сборку и пересобери приложение."
+            )
+            return
+
         con = self.db()
         query = """SELECT id, name, subregion, chest_type, status, x, y
                    FROM chests WHERE region=? AND x IS NOT NULL AND y IS NOT NULL"""
@@ -537,124 +551,152 @@ class ChestHunter(tk.Tk):
         query += " ORDER BY id"
         rows = con.execute(query, args).fetchall()
         con.close()
-
         if not rows:
+            messagebox.showinfo("Карта сундуков", "Для выбранного региона или участка пока нет точек с координатами.")
+            return
+        if self.region.get() != "Мондштадт":
             messagebox.showinfo(
-                "Карта сундуков",
-                "Для выбранного региона или участка пока нет точек с координатами."
+                "Карта региона",
+                "Подложка настоящей карты сейчас подключается для Мондштадта. "
+                "Для остальных регионов пока доступна координатная схема."
             )
             return
 
         win = tk.Toplevel(self)
         win.title("Карта сундуков — " + self.region.get())
-        win.geometry("1050x720")
-        win.minsize(720, 500)
+        win.geometry("1120x780")
+        win.minsize(760, 560)
         win.configure(bg="#07110d")
 
-        header = ttk.Frame(win, padding=(12, 10))
+        header = ttk.Frame(win, padding=(12, 9))
         header.pack(fill="x")
-        ttk.Label(
-            header, text=f"Карта сундуков — {self.region.get()}",
-            font=("Segoe UI", 15, "bold")
-        ).pack(side="left")
-        ttk.Label(
-            header,
-            text=f"Точек на схеме: {len(rows)}  •  Участок: {self.subregion.get()}",
-        ).pack(side="right")
-
+        ttk.Label(header, text="Карта сундуков — Мондштадт", font=("Segoe UI", 15, "bold")).pack(side="left")
+        ttk.Label(header, text=f"Точек: {len(rows)}  •  Участок: {self.subregion.get()}").pack(side="right")
         note = ttk.Label(
             win,
-            text="Схема по игровым координатам X/Y. Это не спутниковая карта и она не показывает дороги, рельеф или высоту.",
-            wraplength=980
+            text="Настоящая подложка официальной интерактивной карты. Перетаскивай карту мышью; колёсико меняет масштаб.",
+            wraplength=1050
         )
         note.pack(anchor="w", padx=14, pady=(0, 6))
 
-        canvas_frame = tk.Frame(win, bg="#07110d", padx=10, pady=4)
+        canvas_frame = tk.Frame(win, bg="#07110d", padx=8, pady=4)
         canvas_frame.pack(fill="both", expand=True)
-        canvas = tk.Canvas(
-            canvas_frame, bg="#0b1812", highlightthickness=1,
-            highlightbackground="#294536"
-        )
+        canvas = tk.Canvas(canvas_frame, bg="#0b1812", highlightthickness=1, highlightbackground="#294536")
         canvas.pack(fill="both", expand=True)
-
-        details = ttk.Label(
-            win, text="Нажми на точку, чтобы посмотреть сведения о сундуке.",
-            padding=(12, 8)
-        )
+        details = ttk.Label(win, text="Нажми на точку, чтобы посмотреть сведения о сундуке.", padding=(12, 7))
         details.pack(fill="x")
-
         controls = ttk.Frame(win, padding=(10, 4, 10, 10))
         controls.pack(fill="x")
         ttk.Label(controls, text="● Несобранный", foreground="#f06b62").pack(side="left", padx=8)
         ttk.Label(controls, text="● Собран", foreground="#39d98a").pack(side="left", padx=8)
         ttk.Label(controls, text="● Проверить", foreground="#79b8ff").pack(side="left", padx=8)
-        selected = {"id": None}
-        point_positions = {}
+        ttk.Button(controls, text="Отметить выбранный собранным", command=lambda: mark_selected_done()).pack(side="right")
+
+        state = {"selected": None, "photo": None, "base": None, "map_origin": None,
+                 "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0, "drag": None, "ready": False}
+        point_items = {}
+        tile_cache_dir = os.path.join(DB_DIR, "map_tiles")
+        os.makedirs(tile_cache_dir, exist_ok=True)
+        meta_url = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/teyvat/meta.json"
+
+        def load_map_tiles():
+            try:
+                req = urllib.request.Request(meta_url, headers={"User-Agent": "GenshinChestHunter/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    meta = json.loads(response.read().decode("utf-8"))
+                zoom_level = -2
+                scale = 2 ** zoom_level
+                origin_x, origin_y = meta["origin"]
+                xs = [float(r[5]) for r in rows]
+                ys = [float(r[6]) for r in rows]
+                # Add a little surrounding terrain around the selected chest cloud.
+                min_px = (min(xs) + origin_x - 420) * scale
+                max_px = (max(xs) + origin_x + 420) * scale
+                min_py = (min(ys) + origin_y - 420) * scale
+                max_py = (max(ys) + origin_y + 420) * scale
+                tx0, tx1 = int(min_px // 256), int(max_px // 256)
+                ty0, ty1 = int(min_py // 256), int(max_py // 256)
+                suffix = ("N" if zoom_level < 0 else "P") + str(abs(zoom_level))
+                version = meta["mapVersion"]
+                base_url = f"https://act-webstatic.mihoyo.com/ys-map-op/map/{meta['mapId']}/{version}"
+                tile_paths = {}
+                for ty in range(ty0, ty1 + 1):
+                    for tx in range(tx0, tx1 + 1):
+                        filename = f"{tx}_{ty}_{suffix}.webp"
+                        path = os.path.join(tile_cache_dir, filename)
+                        if not os.path.exists(path) or os.path.getsize(path) < 100:
+                            url = f"{base_url}/{filename}"
+                            req = urllib.request.Request(url, headers={
+                                "User-Agent": "Mozilla/5.0 GenshinChestHunter/1.0",
+                                "Referer": "https://act.hoyolab.com/"
+                            })
+                            with urllib.request.urlopen(req, timeout=30) as response:
+                                data = response.read()
+                            if not data.startswith(b"RIFF") or data[8:12] != b"WEBP":
+                                raise ValueError(f"Сервер вернул не WebP для тайла {filename}")
+                            with open(path, "wb") as f:
+                                f.write(data)
+                        tile_paths[(tx, ty)] = path
+                mosaic = Image.new("RGBA", ((tx1-tx0+1)*256, (ty1-ty0+1)*256), (12, 24, 18, 255))
+                for (tx, ty), path in tile_paths.items():
+                    try:
+                        tile = Image.open(path).convert("RGBA")
+                        if tile.size != (256, 256):
+                            tile = tile.resize((256, 256))
+                        mosaic.alpha_composite(tile, ((tx-tx0)*256, (ty-ty0)*256))
+                    except Exception:
+                        continue
+                state["base"] = mosaic
+                state["map_origin"] = (origin_x, origin_y, scale, tx0, ty0)
+                state["ready"] = True
+                win.after(0, draw_map)
+            except Exception as exc:
+                win.after(0, lambda err=str(exc): messagebox.showerror(
+                    "Не удалось загрузить карту",
+                    "Не получилось загрузить подложку официальной карты. Проверь интернет-соединение и повтори запуск.\n\n" + err,
+                    parent=win
+                ))
 
         def draw_map(_event=None):
+            if not state["ready"] or state["base"] is None:
+                return
             canvas.delete("all")
-            point_positions.clear()
-            width = max(canvas.winfo_width(), 400)
-            height = max(canvas.winfo_height(), 300)
-            left, top, right, bottom = 65, 30, width - 35, height - 55
-            xs = [float(r[5]) for r in rows]
-            ys = [float(r[6]) for r in rows]
-            min_x, max_x = min(xs), max(xs)
-            min_y, max_y = min(ys), max(ys)
-            span_x = max(max_x - min_x, 1.0)
-            span_y = max(max_y - min_y, 1.0)
-            scale = min((right-left)/span_x, (bottom-top)/span_y)
-            used_w, used_h = span_x*scale, span_y*scale
-            offset_x = left + ((right-left)-used_w)/2
-            offset_y = top + ((bottom-top)-used_h)/2
-
-            # Subtle coordinate grid and axes
-            for i in range(6):
-                gx = left + (right-left)*i/5
-                gy = top + (bottom-top)*i/5
-                canvas.create_line(gx, top, gx, bottom, fill="#1b3528")
-                canvas.create_line(left, gy, right, gy, fill="#1b3528")
-            canvas.create_rectangle(left, top, right, bottom, outline="#31513d")
-            canvas.create_text(left, bottom+22, text=f"X: {min_x:.0f}", fill="#91aa9a", anchor="w")
-            canvas.create_text(right, bottom+22, text=f"X: {max_x:.0f}", fill="#91aa9a", anchor="e")
-            canvas.create_text(left-8, top, text=f"Y: {min_y:.0f}", fill="#91aa9a", anchor="e")
-            canvas.create_text(left-8, bottom, text=f"Y: {max_y:.0f}", fill="#91aa9a", anchor="e")
-
+            point_items.clear()
+            width = max(canvas.winfo_width(), 500)
+            height = max(canvas.winfo_height(), 350)
+            base = state["base"]
+            fit = min((width-30)/base.width, (height-30)/base.height)
+            display_scale = fit * state["zoom"]
+            image = base.resize((max(1, int(base.width*display_scale)), max(1, int(base.height*display_scale))), Image.Resampling.LANCZOS)
+            state["photo"] = ImageTk.PhotoImage(image)
+            ox = (width-image.width)/2 + state["pan_x"]
+            oy = (height-image.height)/2 + state["pan_y"]
+            canvas.create_image(ox, oy, image=state["photo"], anchor="nw", tags=("map_image",))
+            origin_x, origin_y, map_scale, tx0, ty0 = state["map_origin"]
             for row in rows:
                 cid, name, subregion, chest_type, status, x, y = row
-                px = offset_x + (float(x)-min_x)*scale
-                py = offset_y + (float(y)-min_y)*scale
-                color = "#39d98a" if status == "Собран" else (
-                    "#79b8ff" if status == "Проверить" else "#f06b62"
-                )
-                radius = 6 if selected["id"] == cid else 4
-                if selected["id"] == cid:
-                    canvas.create_oval(px-10, py-10, px+10, py+10,
-                                       outline="#ffffff", width=2)
-                marker = canvas.create_oval(
-                    px-radius, py-radius, px+radius, py+radius,
-                    fill=color, outline="#07110d", width=1,
-                    tags=(f"chest_{cid}",)
-                )
-                canvas.tag_bind(
-                    marker, "<Button-1>",
-                    lambda event, chest_id=cid: select_point(chest_id)
-                )
-                point_positions[cid] = (px, py)
+                mx = ((float(x)+origin_x)*map_scale - tx0*256) * display_scale + ox
+                my = ((float(y)+origin_y)*map_scale - ty0*256) * display_scale + oy
+                color = "#39d98a" if status == "Собран" else ("#79b8ff" if status == "Проверить" else "#f06b62")
+                radius = max(3, min(7, 4*state["zoom"]))
+                if state["selected"] == cid:
+                    canvas.create_oval(mx-9, my-9, mx+9, my+9, outline="#ffffff", width=2)
+                item = canvas.create_oval(mx-radius, my-radius, mx+radius, my+radius,
+                                          fill=color, outline="#07110d", width=1,
+                                          tags=(f"chest_{cid}",))
+                canvas.tag_bind(item, "<Button-1>", lambda event, chest_id=cid: select_point(chest_id))
+                point_items[cid] = item
 
         def select_point(chest_id):
             row = next((r for r in rows if r[0] == chest_id), None)
-            if not row:
+            if row is None:
                 return
-            selected["id"] = chest_id
-            details.config(
-                text=f"{row[1]}  |  Участок: {row[2]}  |  Тип: {row[3]}  |  "
-                     f"Статус: {row[4]}  |  Координаты: {row[5]:g}, {row[6]:g}"
-            )
+            state["selected"] = chest_id
+            details.config(text=f"{row[1]}  |  Участок: {row[2]}  |  Тип: {row[3]}  |  Статус: {row[4]}  |  Координаты: {row[5]:g}, {row[6]:g}")
             draw_map()
 
         def mark_selected_done():
-            chest_id = selected["id"]
+            chest_id = state["selected"]
             if chest_id is None:
                 messagebox.showinfo("Карта сундуков", "Сначала выбери точку на карте.", parent=win)
                 return
@@ -669,12 +711,34 @@ class ChestHunter(tk.Tk):
             self.refresh()
             select_point(chest_id)
 
-        ttk.Button(
-            controls, text="Отметить выбранный собранным",
-            command=mark_selected_done
-        ).pack(side="right")
+        def zoom_map(event):
+            factor = 1.15 if event.delta > 0 else 1/1.15
+            state["zoom"] = max(0.65, min(5.0, state["zoom"]*factor))
+            draw_map()
+
+        def start_pan(event):
+            state["drag"] = (event.x, event.y, state["pan_x"], state["pan_y"])
+        def move_pan(event):
+            if state["drag"]:
+                sx, sy, px, py = state["drag"]
+                state["pan_x"] = px + event.x - sx
+                state["pan_y"] = py + event.y - sy
+                draw_map()
+        def stop_pan(_event):
+            state["drag"] = None
+
         canvas.bind("<Configure>", draw_map)
-        draw_map()
+        canvas.bind("<MouseWheel>", zoom_map)
+        canvas.bind("<Button-4>", lambda e: zoom_map(type("Wheel", (), {"delta": 120})()))
+        canvas.bind("<Button-5>", lambda e: zoom_map(type("Wheel", (), {"delta": -120})()))
+        canvas.bind("<ButtonPress-3>", start_pan)
+        canvas.bind("<B3-Motion>", move_pan)
+        canvas.bind("<ButtonRelease-3>", stop_pan)
+        ttk.Label(win, text="Подложка: официальные тайлы HoYoverse; маркеры и статусы — локальная база программы.", padding=(12, 2)).pack(anchor="w")
+        ttk.Label(win, text="ЛКМ — выбрать сундук • ПКМ + перетаскивание — двигать карту • колёсико — масштаб", padding=(12, 2)).pack(anchor="w")
+        ttk.Label(win, text="", padding=(0, 1)).pack()
+        ttk.Label(win, text="Загрузка карты и тайлов… при первом запуске потребуется интернет.", padding=(12, 4)).pack(anchor="w")
+        threading.Thread(target=load_map_tiles, daemon=True).start()
 
     def route_order(self):
         con=self.db()
