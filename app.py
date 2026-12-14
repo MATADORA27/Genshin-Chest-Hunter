@@ -131,6 +131,7 @@ class ChestHunter(tk.Tk):
         self.search = tk.StringVar()
         self._style()
         self._build()
+        self.on_region()  # Initialize the area dropdown on first launch.
         self.refresh()
 
     def _style(self):
