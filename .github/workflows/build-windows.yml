@@ -1,10 +1,9 @@
-
 name: Build Windows EXE
 
 on:
   workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
 
 jobs:
   build:
@@ -12,20 +11,37 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install build tools
-        run: python -m pip install --upgrade pip pyinstaller pillow
+
+      - name: Install build tools and tracking dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller pillow numpy opencv-python-headless
+
+      - name: Verify OpenCV and NumPy
+        run: |
+          python -c "import cv2, numpy; print('OpenCV:', cv2.__version__); print('NumPy:', numpy.__version__)"
+
       - name: Build standalone EXE
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name Genshin_Chest_Hunter app.py
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed
+          --collect-all cv2
+          --collect-all numpy
+          --hidden-import=cv2
+          --hidden-import=numpy
+          --name Genshin_Chest_Hunter app.py
+
       - name: Package
         run: |
           New-Item -ItemType Directory -Force -Path release
           Copy-Item dist/Genshin_Chest_Hunter.exe release/
           Copy-Item README_RU.txt release/
           Compress-Archive -Path release/* -DestinationPath Genshin_Chest_Hunter_Windows.zip -Force
+
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
