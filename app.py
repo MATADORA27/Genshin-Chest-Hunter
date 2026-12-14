@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import webbrowser
 import threading
+import time
 import urllib.request
 
 try:
@@ -629,63 +630,54 @@ class ChestHunter(tk.Tk):
         os.makedirs(tile_cache_dir, exist_ok=True)
         meta_url = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/teyvat/meta.json"
 
-        def load_map_tiles():
-            try:
-                req = urllib.request.Request(meta_url, headers={"User-Agent": "GenshinChestHunter/1.0"})
-                with urllib.request.urlopen(req, timeout=30) as response:
-                    meta = json.loads(response.read().decode("utf-8"))
-                zoom_level = -2
-                scale = 2 ** zoom_level
-                origin_x, origin_y = meta["origin"]
-                xs = [float(r[5]) for r in rows]
-                ys = [float(r[6]) for r in rows]
-                # Add a little surrounding terrain around the selected chest cloud.
-                min_px = (min(xs) + origin_x - 420) * scale
-                max_px = (max(xs) + origin_x + 420) * scale
-                min_py = (min(ys) + origin_y - 420) * scale
-                max_py = (max(ys) + origin_y + 420) * scale
-                tx0, tx1 = int(min_px // 256), int(max_px // 256)
-                ty0, ty1 = int(min_py // 256), int(max_py // 256)
-                suffix = ("N" if zoom_level < 0 else "P") + str(abs(zoom_level))
-                version = meta["mapVersion"]
-                base_url = f"https://act-webstatic.mihoyo.com/ys-map-op/map/{meta['mapId']}/{version}"
-                tile_paths = {}
-                for ty in range(ty0, ty1 + 1):
-                    for tx in range(tx0, tx1 + 1):
-                        filename = f"{tx}_{ty}_{suffix}.webp"
-                        path = os.path.join(tile_cache_dir, filename)
-                        if not os.path.exists(path) or os.path.getsize(path) < 100:
-                            url = f"{base_url}/{filename}"
-                            req = urllib.request.Request(url, headers={
-                                "User-Agent": "Mozilla/5.0 GenshinChestHunter/1.0",
-                                "Referer": "https://act.hoyolab.com/"
-                            })
-                            with urllib.request.urlopen(req, timeout=30) as response:
-                                data = response.read()
-                            if not data.startswith(b"RIFF") or data[8:12] != b"WEBP":
-                                raise ValueError(f"Сервер вернул не WebP для тайла {filename}")
-                            with open(path, "wb") as f:
-                                f.write(data)
-                        tile_paths[(tx, ty)] = path
-                mosaic = Image.new("RGBA", ((tx1-tx0+1)*256, (ty1-ty0+1)*256), (12, 24, 18, 255))
-                for (tx, ty), path in tile_paths.items():
-                    try:
-                        tile = Image.open(path).convert("RGBA")
-                        if tile.size != (256, 256):
-                            tile = tile.resize((256, 256))
-                        mosaic.alpha_composite(tile, ((tx-tx0)*256, (ty-ty0)*256))
-                    except Exception:
-                        continue
-                state["base"] = mosaic
-                state["map_origin"] = (origin_x, origin_y, scale, tx0, ty0)
-                state["ready"] = True
-                win.after(0, draw_map)
-            except Exception as exc:
-                win.after(0, lambda err=str(exc): messagebox.showerror(
-                    "Не удалось загрузить карту",
-                    "Не получилось загрузить подложку официальной карты. Проверь интернет-соединение и повтори запуск.\n\n" + err,
-                    parent=win
-                ))
+        def set_player_position_from_click(event):
+            if not state["placing_player"]:
+                return "break"
+            tr = state.get("transform")
+            if not tr:
+                note.configure(text="Карта ещё загружается. Подожди появления подложки и попробуй снова.")
+                return "break"
+
+            # Tk canvas events are in widget coordinates. Convert to canvas
+            # coordinates, then test against the exact displayed map image bounds.
+            click_x = canvas.canvasx(event.x)
+            click_y = canvas.canvasy(event.y)
+            left, top = tr["ox"], tr["oy"]
+            right = left + tr["rendered_width"]
+            bottom = top + tr["rendered_height"]
+
+            if not (left <= click_x <= right and top <= click_y <= bottom):
+                note.configure(
+                    text=f"Клик вне изображения карты (клик {click_x:.0f},{click_y:.0f}; "
+                         f"карта {left:.0f},{top:.0f}–{right:.0f},{bottom:.0f}). "
+                         "Нажми внутри изображения."
+                )
+                return "break"
+
+            # Invert the same transform used to draw the map. Include tile-origin
+            # offsets (tx0/ty0), which are essential for world-coordinate mapping.
+            local_x = (click_x - left) / tr["display_scale"]
+            local_y = (click_y - top) / tr["display_scale"]
+            world_x = (local_x + tr["tx0"] * 256) / tr["map_scale"] - tr["origin_x"]
+            world_y = (local_y + tr["ty0"] * 256) / tr["map_scale"] - tr["origin_y"]
+
+            state["player_position"] = (world_x, world_y)
+            state["placing_player"] = False
+            con = self.db()
+            con.execute(
+                "INSERT INTO player_position(region, x, y, updated_at) VALUES(?,?,?,CURRENT_TIMESTAMP) "
+                "ON CONFLICT(region) DO UPDATE SET x=excluded.x, y=excluded.y, updated_at=CURRENT_TIMESTAMP",
+                (self.region.get(), world_x, world_y)
+            )
+            con.commit()
+            con.close()
+            note.configure(
+                text=f"ЗЕЛЁНЫЙ МАРКЕР УСТАНОВЛЕН: X={world_x:.1f}, Y={world_y:.1f}. "
+                     "Координаты сохранены для региона {self.region.get()}."
+            )
+            canvas.configure(cursor="")
+            draw_map()
+            return "break"
 
         def draw_map(_event=None):
             if not state["ready"] or state["base"] is None:
@@ -790,10 +782,10 @@ class ChestHunter(tk.Tk):
             ).pack(anchor="w")
             ttk.Label(
                 panel,
-                text=("Программа будет сравнивать кадры мини-карты и оценивать, "
-                      "как смещается местность относительно стрелки. Это экспериментальная "
-                      "оценка: масштаб нужно будет откалибровать, а телепорты/повороты камеры "
-                      "могут давать скачки."),
+                text=("Live Tracking 2.0 сопоставляет ориентиры местности между кадрами мини-карты "
+                      "и оценивает сдвиг с компенсацией поворота. Это экспериментальная "
+                      "оценка, не точная GPS-навигация: масштаб требует калибровки, "
+                      "а телепорты и резкие повороты камеры отбрасываются."),
                 wraplength=480, padding=(10, 2)
             ).pack(anchor="w")
 
@@ -841,71 +833,143 @@ class ChestHunter(tk.Tk):
                 rgb = np.asarray(image.convert("RGB"))
                 gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
                 h, w = gray.shape
-                # Focus on the central terrain circle, excluding UI at crop edges
-                # and the player arrow at the very center.
+
+                # The selected crop contains the minimap. Keep a broad circular
+                # terrain region, excluding the fixed player arrow and UI.
+                center = (int(w * 0.50), int(h * 0.38))
+                radius = int(min(w, h) * 0.39)
                 mask = np.zeros((h, w), dtype=np.uint8)
-                cv2.circle(mask, (int(w*.52), int(h*.40)), int(min(w,h)*.39), 255, -1)
-                cv2.circle(mask, (int(w*.52), int(h*.40)), max(7, int(min(w,h)*.055)), 0, -1)
-                gray = cv2.GaussianBlur(gray, (5,5), 0)
-                gray = cv2.resize(gray, (256,256), interpolation=cv2.INTER_AREA)
-                mask = cv2.resize(mask, (256,256), interpolation=cv2.INTER_NEAREST)
-                gray = cv2.bitwise_and(gray, gray, mask=mask)
-                return gray.astype("float32")
+                cv2.circle(mask, center, radius, 255, -1)
+                cv2.circle(mask, center, max(9, int(min(w, h) * 0.075)), 0, -1)
+
+                # Keep the original crop resolution: ORB keypoints are matched
+                # in the actual minimap pixel coordinate system.
+                gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+                return gray, mask, center
 
             def tracking_tick():
                 if not runtime["active"] or not panel.winfo_exists():
                     return
                 try:
                     import cv2
-                    current = make_track_frame(grab_minimap())
-                    if runtime["previous"] is None:
-                        runtime["previous"] = current
-                        status_var.set("Первый кадр получен. Иди персонажем по земле, не открывая карту и меню.")
+                    import numpy as np
+
+                    gray, mask, center = make_track_frame(grab_minimap())
+                    orb = cv2.ORB_create(
+                        nfeatures=700, scaleFactor=1.2, nlevels=8,
+                        edgeThreshold=15, patchSize=31, fastThreshold=9
+                    )
+                    keypoints, descriptors = orb.detectAndCompute(gray, mask)
+
+                    if descriptors is None or len(keypoints) < 12:
+                        runtime["bad"] += 1
+                        status_var.set(
+                            f"Мало ориентиров на мини-карте. Найдено: {len(keypoints)}; "
+                            f"успешно: {runtime['good']}; пропущено: {runtime['bad']}. "
+                            "Убедись, что игра видна и мини-карта не закрыта."
+                        )
+                    elif runtime["previous"] is None:
+                        runtime["previous"] = (keypoints, descriptors, gray.shape, center)
+                        status_var.set(
+                            f"Первый кадр принят: ориентиров {len(keypoints)}. "
+                            "Теперь иди прямо по земле, не открывая меню."
+                        )
                     else:
-                        window_fn = cv2.createHanningWindow((256,256), cv2.CV_32F)
-                        (sx, sy), response = cv2.phaseCorrelate(runtime["previous"], current, window_fn)
-                        runtime["previous"] = current
-                        if response >= 0.08 and abs(sx) < 18 and abs(sy) < 18:
-                            runtime["good"] += 1
-                            # Terrain shifts opposite to player movement on the minimap.
-                            dx = -float(sx) * float(scale_var.get().replace(",", "."))
-                            dy = -float(sy) * float(scale_var.get().replace(",", "."))
-                            runtime["accum_x"] += dx
-                            runtime["accum_y"] += dy
-                            px, py = state["player_position"]
-                            state["player_position"] = (px + dx, py + dy)
-                            con = self.db()
-                            con.execute(
-                                "INSERT INTO player_position(region, x, y, updated_at) VALUES(?,?,?,CURRENT_TIMESTAMP) "
-                                "ON CONFLICT(region) DO UPDATE SET x=excluded.x, y=excluded.y, updated_at=CURRENT_TIMESTAMP",
-                                (self.region.get(), px + dx, py + dy)
+                        prev_kp, prev_desc, prev_shape, prev_center = runtime["previous"]
+                        matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+                        pairs = matcher.knnMatch(prev_desc, descriptors, k=2)
+                        good_matches = [
+                            m for pair in pairs if len(pair) == 2
+                            for m, n in [pair] if m.distance < 0.72 * n.distance
+                        ]
+
+                        if len(good_matches) >= 10:
+                            old_pts = np.float32(
+                                [prev_kp[m.queryIdx].pt for m in good_matches]
+                            ).reshape(-1, 1, 2)
+                            new_pts = np.float32(
+                                [keypoints[m.trainIdx].pt for m in good_matches]
+                            ).reshape(-1, 1, 2)
+                            affine, inlier_mask = cv2.estimateAffinePartial2D(
+                                old_pts, new_pts, method=cv2.RANSAC,
+                                ransacReprojThreshold=3.0,
+                                maxIters=2000, confidence=0.98, refineIters=10
                             )
-                            con.commit()
-                            con.close()
-                            draw_map()
-                            status_var.set(
-                                f"Отслеживание работает: принято кадров {runtime['good']}; "
-                                f"последнее смещение {dx:+.1f}, {dy:+.1f}; "
-                                f"накоплено {runtime['accum_x']:+.1f}, {runtime['accum_y']:+.1f}. "
-                                "Масштаб пока предварительный."
-                            )
+                        else:
+                            affine, inlier_mask = None, None
+
+                        inliers = int(inlier_mask.sum()) if inlier_mask is not None else 0
+                        inlier_ratio = inliers / max(1, len(good_matches))
+
+                        # Always advance the reference frame to avoid accumulating
+                        # a stale comparison after a camera turn or rejected frame.
+                        runtime["previous"] = (keypoints, descriptors, gray.shape, center)
+
+                        if affine is not None and inliers >= 8 and inlier_ratio >= 0.35:
+                            a, b, tx = affine[0]
+                            c, d, ty = affine[1]
+                            cx, cy = center
+                            # Estimate terrain displacement at the fixed player-arrow
+                            # anchor, compensating for minimap rotation/scale.
+                            mapped_x = a * cx + b * cy + tx
+                            mapped_y = c * cx + d * cy + ty
+                            terrain_dx = mapped_x - cx
+                            terrain_dy = mapped_y - cy
+
+                            # Reject teleports, large camera jumps, and poor matches.
+                            if abs(terrain_dx) <= 14 and abs(terrain_dy) <= 14:
+                                scale = float(scale_var.get().replace(",", "."))
+                                dx = -terrain_dx * scale
+                                dy = -terrain_dy * scale
+                                px, py = state["player_position"]
+                                next_x, next_y = px + dx, py + dy
+
+                                runtime["good"] += 1
+                                runtime["last_shift"] = (dx, dy)
+                                runtime["accum_x"] += dx
+                                runtime["accum_y"] += dy
+                                state["player_position"] = (next_x, next_y)
+
+                                con = self.db()
+                                con.execute(
+                                    "INSERT INTO player_position(region, x, y, updated_at) "
+                                    "VALUES(?,?,?,CURRENT_TIMESTAMP) "
+                                    "ON CONFLICT(region) DO UPDATE SET "
+                                    "x=excluded.x, y=excluded.y, updated_at=CURRENT_TIMESTAMP",
+                                    (self.region.get(), next_x, next_y)
+                                )
+                                con.commit()
+                                con.close()
+                                draw_map()
+                                status_var.set(
+                                    f"Live 2.0: принято {runtime['good']} кадров; "
+                                    f"ориентиров {len(good_matches)}, совпадений RANSAC {inliers} "
+                                    f"({inlier_ratio:.0%}); последнее смещение "
+                                    f"{dx:+.2f}, {dy:+.2f}; накоплено "
+                                    f"{runtime['accum_x']:+.1f}, {runtime['accum_y']:+.1f}. "
+                                    "Масштаб требует калибровки."
+                                )
+                            else:
+                                runtime["bad"] += 1
+                                status_var.set(
+                                    f"Скачок отфильтрован ({terrain_dx:+.1f}, {terrain_dy:+.1f} px). "
+                                    f"Успешно: {runtime['good']}; пропущено: {runtime['bad']}. "
+                                    "Иди прямо и держи камеру спокойно."
+                                )
                         else:
                             runtime["bad"] += 1
                             status_var.set(
-                                f"Кадр не принят (качество {response:.2f}). Успешно: {runtime['good']}, "
-                                f"пропущено: {runtime['bad']}. Не делай резких поворотов и не открывай меню."
+                                f"Недостаточно надёжных ориентиров: совпадений {len(good_matches)}, "
+                                f"RANSAC {inliers} ({inlier_ratio:.0%}). "
+                                f"Успешно: {runtime['good']}; пропущено: {runtime['bad']}."
                             )
                 except Exception as exc:
                     runtime["active"] = False
                     state["live_tracking"] = False
                     detail = f"{type(exc).__name__}: {exc}"
-                    status_var.set("ОШИБКА ОТСЛЕЖИВАНИЯ: " + detail)
+                    status_var.set("Ошибка отслеживания: " + detail)
                     start_button.configure(text="Начать отслеживание")
-                    messagebox.showerror(
-                        "Ошибка живого отслеживания",
-                        "Не удалось получить или обработать кадр мини-карты.\\n\\n" + detail,
-                        parent=panel
-                    )
+                    messagebox.showerror("Ошибка Live Tracking 2.0", detail, parent=panel)
                     return
                 state["live_after_id"] = panel.after(700, tracking_tick)
 
@@ -918,30 +982,10 @@ class ChestHunter(tk.Tk):
                     except ValueError:
                         messagebox.showerror("Масштаб", "Введи число от 0,05 до 20.", parent=panel)
                         return
-
-                    # Check native dependencies before changing the UI state.
-                    # In a PyInstaller EXE, missing OpenCV/NumPy otherwise looks
-                    # like a dead button to the user.
-                    try:
-                        import cv2
-                        import numpy as np
-                        _ = cv2.__version__, np.__version__
-                    except Exception as exc:
-                        detail = (
-                            "Не удалось загрузить OpenCV/NumPy. "
-                            "Нужна новая сборка EXE с этими библиотеками.\\n\\n"
-                            f"Подробности: {type(exc).__name__}: {exc}"
-                        )
-                        status_var.set(detail)
-                        messagebox.showerror("Не запускается отслеживание", detail, parent=panel)
-                        return
-
                     runtime["active"] = True
                     state["live_tracking"] = True
                     runtime["previous"] = None
                     start_button.configure(text="Остановить отслеживание")
-                    status_var.set("Запуск: проверяю захват мини-карты…")
-                    panel.update_idletasks()
                     tracking_tick()
                 else:
                     runtime["active"] = False
