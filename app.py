@@ -898,8 +898,14 @@ class ChestHunter(tk.Tk):
                 except Exception as exc:
                     runtime["active"] = False
                     state["live_tracking"] = False
-                    status_var.set("Ошибка отслеживания: " + str(exc))
+                    detail = f"{type(exc).__name__}: {exc}"
+                    status_var.set("ОШИБКА ОТСЛЕЖИВАНИЯ: " + detail)
                     start_button.configure(text="Начать отслеживание")
+                    messagebox.showerror(
+                        "Ошибка живого отслеживания",
+                        "Не удалось получить или обработать кадр мини-карты.\\n\\n" + detail,
+                        parent=panel
+                    )
                     return
                 state["live_after_id"] = panel.after(700, tracking_tick)
 
@@ -912,10 +918,30 @@ class ChestHunter(tk.Tk):
                     except ValueError:
                         messagebox.showerror("Масштаб", "Введи число от 0,05 до 20.", parent=panel)
                         return
+
+                    # Check native dependencies before changing the UI state.
+                    # In a PyInstaller EXE, missing OpenCV/NumPy otherwise looks
+                    # like a dead button to the user.
+                    try:
+                        import cv2
+                        import numpy as np
+                        _ = cv2.__version__, np.__version__
+                    except Exception as exc:
+                        detail = (
+                            "Не удалось загрузить OpenCV/NumPy. "
+                            "Нужна новая сборка EXE с этими библиотеками.\\n\\n"
+                            f"Подробности: {type(exc).__name__}: {exc}"
+                        )
+                        status_var.set(detail)
+                        messagebox.showerror("Не запускается отслеживание", detail, parent=panel)
+                        return
+
                     runtime["active"] = True
                     state["live_tracking"] = True
                     runtime["previous"] = None
                     start_button.configure(text="Остановить отслеживание")
+                    status_var.set("Запуск: проверяю захват мини-карты…")
+                    panel.update_idletasks()
                     tracking_tick()
                 else:
                     runtime["active"] = False
