@@ -699,13 +699,15 @@ class ChestHunter(tk.Tk):
             state["photo"] = ImageTk.PhotoImage(image)
             ox = (width-image.width)/2 + state["pan_x"]
             oy = (height-image.height)/2 + state["pan_y"]
-            canvas.create_image(ox, oy, image=state["photo"], anchor="nw", tags=("map_image",))
+            map_image_item = canvas.create_image(ox, oy, image=state["photo"], anchor="nw", tags=("map_image",))
             origin_x, origin_y, map_scale, tx0, ty0 = state["map_origin"]
             state["transform"] = {
                 "display_scale": display_scale, "ox": ox, "oy": oy,
                 "origin_x": origin_x, "origin_y": origin_y,
                 "map_scale": map_scale, "tx0": tx0, "ty0": ty0,
                 "base_width": base.width, "base_height": base.height,
+                "rendered_width": image.width, "rendered_height": image.height,
+                "map_image_item": map_image_item,
             }
 
             def to_canvas(point):
@@ -791,21 +793,34 @@ class ChestHunter(tk.Tk):
         def set_player_position_from_click(event):
             if not state["placing_player"]:
                 return "break"
-            if not state["transform"]:
+            tr = state.get("transform")
+            if not tr:
                 note.configure(text="Карта ещё загружается. Подожди появления подложки и попробуй снова.")
                 return "break"
-            tr = state["transform"]
-            # Use canvas coordinates explicitly; this remains correct if the
-            # canvas later gains a scrollregion or the window is resized.
+
+            # Tk canvas events are in widget coordinates. Convert to canvas
+            # coordinates, then test against the exact displayed map image bounds.
             click_x = canvas.canvasx(event.x)
             click_y = canvas.canvasy(event.y)
-            local_x = (click_x - tr["ox"]) / tr["display_scale"] + tr["tx0"] * 256
-            local_y = (click_y - tr["oy"]) / tr["display_scale"] + tr["ty0"] * 256
-            if not (0 <= local_x <= tr["base_width"] and 0 <= local_y <= tr["base_height"]):
-                note.configure(text="Щёлкни по самой карте, а не за её пределами. Режим установки остаётся включён.")
+            left, top = tr["ox"], tr["oy"]
+            right = left + tr["rendered_width"]
+            bottom = top + tr["rendered_height"]
+
+            if not (left <= click_x <= right and top <= click_y <= bottom):
+                note.configure(
+                    text=f"Клик вне изображения карты (клик {click_x:.0f},{click_y:.0f}; "
+                         f"карта {left:.0f},{top:.0f}–{right:.0f},{bottom:.0f}). "
+                         "Нажми внутри изображения."
+                )
                 return "break"
-            world_x = local_x / tr["map_scale"] - tr["origin_x"]
-            world_y = local_y / tr["map_scale"] - tr["origin_y"]
+
+            # Invert the same transform used to draw the map. Include tile-origin
+            # offsets (tx0/ty0), which are essential for world-coordinate mapping.
+            local_x = (click_x - left) / tr["display_scale"]
+            local_y = (click_y - top) / tr["display_scale"]
+            world_x = (local_x + tr["tx0"] * 256) / tr["map_scale"] - tr["origin_x"]
+            world_y = (local_y + tr["ty0"] * 256) / tr["map_scale"] - tr["origin_y"]
+
             state["player_position"] = (world_x, world_y)
             state["placing_player"] = False
             con = self.db()
@@ -818,7 +833,7 @@ class ChestHunter(tk.Tk):
             con.close()
             note.configure(
                 text=f"ЗЕЛЁНЫЙ МАРКЕР УСТАНОВЛЕН: X={world_x:.1f}, Y={world_y:.1f}. "
-                     "Положение сохранено для этого региона."
+                     "Координаты сохранены для региона {self.region.get()}."
             )
             canvas.configure(cursor="")
             draw_map()
