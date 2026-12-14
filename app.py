@@ -630,6 +630,221 @@ class ChestHunter(tk.Tk):
         os.makedirs(tile_cache_dir, exist_ok=True)
         meta_url = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/teyvat/meta.json"
 
+        def load_map_tiles():
+            """Load a bounded, cached set of official Teyvat tiles; keep chest map usable offline."""
+            import concurrent.futures
+            import io
+            import json
+            import math
+            import urllib.request
+            from PIL import Image, ImageDraw
+
+            def ui_status(message):
+                try:
+                    win.after(0, lambda msg=message: note.configure(text=msg))
+                except Exception:
+                    pass
+
+            cache_meta = os.path.join(tile_cache_dir, "meta.json")
+            meta = None
+            try:
+                request = urllib.request.Request(
+                    meta_url,
+                    headers={"User-Agent": "Mozilla/5.0", "Referer": "https://act.mihoyo.com/"}
+                )
+                with urllib.request.urlopen(request, timeout=12) as response:
+                    meta = json.loads(response.read().decode("utf-8"))
+                with open(cache_meta, "w", encoding="utf-8") as f:
+                    json.dump(meta, f)
+            except Exception:
+                try:
+                    with open(cache_meta, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                except Exception:
+                    meta = None
+
+            # If metadata is unavailable, still show all chest markers on a local
+            # coordinate canvas instead of leaving the map window completely blank.
+            if not meta:
+                xs = [float(r[5]) for r in rows]
+                ys = [float(r[6]) for r in rows]
+                scale = 0.25
+                origin_x = origin_y = 0.0
+                margin = 500.0
+                tx0 = math.floor((min(xs) - margin) * scale / 256)
+                ty0 = math.floor((min(ys) - margin) * scale / 256)
+                tx1 = math.floor((max(xs) + margin) * scale / 256)
+                ty1 = math.floor((max(ys) + margin) * scale / 256)
+                fallback = Image.new("RGB", ((tx1-tx0+1)*256, (ty1-ty0+1)*256), "#14251d")
+                d = ImageDraw.Draw(fallback)
+                for x in range(0, fallback.width, 256):
+                    d.line((x, 0, x, fallback.height), fill="#294536")
+                for y in range(0, fallback.height, 256):
+                    d.line((0, y, fallback.width, y), fill="#294536")
+                def apply_fallback():
+                    if not win.winfo_exists():
+                        return
+                    state["base"] = fallback
+                    state["map_origin"] = (origin_x, origin_y, scale, tx0, ty0)
+                    state["ready"] = True
+                    draw_map()
+                    note.configure(
+                        text="Не удалось получить метаданные карты. Показана локальная координатная схема; "
+                             "маркеры и прогресс доступны. Проверь интернет и перезапусти карту."
+                    )
+                win.after(0, apply_fallback)
+                return
+
+            try:
+                origin_x, origin_y = map(float, meta["origin"])
+                # z=-2 is a useful balance between detail and download size.
+                zoom_level = -2
+                map_scale = 2 ** zoom_level
+                xs = [float(r[5]) for r in rows]
+                ys = [float(r[6]) for r in rows]
+                # Add a generous border so the user can pan around the edge points.
+                margin_world = 650.0
+                px0 = (min(xs) + origin_x - margin_world) * map_scale
+                py0 = (min(ys) + origin_y - margin_world) * map_scale
+                px1 = (max(xs) + origin_x + margin_world) * map_scale
+                py1 = (max(ys) + origin_y + margin_world) * map_scale
+                tx0, ty0 = math.floor(px0 / 256), math.floor(py0 / 256)
+                tx1, ty1 = math.floor(px1 / 256), math.floor(py1 / 256)
+
+                # Clamp to the official map tile pyramid bounds.
+                total_w, total_h = map(int, meta["totalSize"])
+                cols = max(1, int(total_w * map_scale / 256))
+                tile_rows = max(1, int(total_h * map_scale / 256))
+                tx0, ty0 = max(0, tx0), max(0, ty0)
+                tx1, ty1 = min(cols - 1, tx1), min(tile_rows - 1, ty1)
+                if tx1 < tx0 or ty1 < ty0:
+                    raise ValueError("Координаты сундуков вне границ официальной карты.")
+
+                suffix = f"{'N' if zoom_level < 0 else 'P'}{abs(zoom_level)}"
+                version = str(meta.get("mapVersion", "current"))
+                url_template = meta.get("cdnTileUrlTemplate") or (
+                    "https://act-webstatic.mihoyo.com/ys-map-op/map/{mapId}/{mapVersion}/"
+                    "{x}_{y}_{suffix}.webp"
+                )
+                tile_jobs = [
+                    (x, y, os.path.join(tile_cache_dir, f"{version}_{x}_{y}_{suffix}.webp"))
+                    for y in range(ty0, ty1 + 1)
+                    for x in range(tx0, tx1 + 1)
+                ]
+                ui_status(f"Загружаю подложку: {len(tile_jobs)} тайлов. Уже сохранённые тайлы будут взяты из кэша.")
+
+                def get_tile(job):
+                    x, y, path = job
+                    if os.path.isfile(path):
+                        try:
+                            with Image.open(path) as cached:
+                                return x, y, cached.convert("RGB"), None
+                        except Exception:
+                            try:
+                                os.remove(path)
+                            except OSError:
+                                pass
+                    url = url_template.format(
+                        mapId=meta.get("mapId", 2),
+                        mapVersion=version, x=x, y=y, suffix=suffix
+                    )
+                    last_error = None
+                    for attempt in range(3):
+                        try:
+                            req = urllib.request.Request(
+                                url,
+                                headers={
+                                    "User-Agent": "Mozilla/5.0",
+                                    "Referer": "https://act.mihoyo.com/"
+                                }
+                            )
+                            with urllib.request.urlopen(req, timeout=15) as response:
+                                data = response.read()
+                            with Image.open(io.BytesIO(data)) as tile:
+                                tile = tile.convert("RGB")
+                            try:
+                                tile.save(path, format="WEBP", quality=92)
+                            except Exception:
+                                pass
+                            return x, y, tile, None
+                        except Exception as exc:
+                            last_error = exc
+                            time.sleep(0.6 * (attempt + 1))
+                    return x, y, None, str(last_error)
+
+                tiles = {}
+                errors = []
+                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                    futures = [pool.submit(get_tile, job) for job in tile_jobs]
+                    for completed, future in enumerate(concurrent.futures.as_completed(futures), 1):
+                        x, y, tile, error = future.result()
+                        if tile is not None:
+                            tiles[(x, y)] = tile
+                        elif error:
+                            errors.append(f"{x}_{y}: {error}")
+                        if completed % 8 == 0 or completed == len(futures):
+                            ui_status(
+                                f"Загрузка карты: {completed}/{len(futures)} тайлов; "
+                                f"из кэша и сети получено {len(tiles)}."
+                            )
+
+                mosaic = Image.new(
+                    "RGB", ((tx1-tx0+1)*256, (ty1-ty0+1)*256), "#14251d"
+                )
+                for (x, y), tile in tiles.items():
+                    if tile.size != (256, 256):
+                        tile = tile.resize((256, 256), Image.Resampling.LANCZOS)
+                    mosaic.paste(tile, ((x-tx0)*256, (y-ty0)*256))
+
+                def apply_map():
+                    if not win.winfo_exists():
+                        return
+                    state["base"] = mosaic
+                    state["map_origin"] = (origin_x, origin_y, map_scale, tx0, ty0)
+                    state["ready"] = True
+                    draw_map()
+                    if errors:
+                        note.configure(
+                            text=f"Карта загружена частично: {len(tiles)}/{len(tile_jobs)} тайлов. "
+                                 "Недостающие области показаны тёмным фоном; повторный запуск попробует "
+                                 "докачать их. Маркеры и статусы сохранены."
+                        )
+                    else:
+                        note.configure(
+                            text=f"Карта загружена: {len(tiles)} тайлов. Перетаскивай карту мышью; "
+                                 "колёсико меняет масштаб."
+                        )
+                win.after(0, apply_map)
+
+            except Exception as exc:
+                # A failed online basemap must never make the chest map unusable.
+                xs = [float(r[5]) for r in rows]
+                ys = [float(r[6]) for r in rows]
+                scale = 0.25
+                margin = 500.0
+                tx0 = math.floor((min(xs)-margin)*scale/256)
+                ty0 = math.floor((min(ys)-margin)*scale/256)
+                tx1 = math.floor((max(xs)+margin)*scale/256)
+                ty1 = math.floor((max(ys)+margin)*scale/256)
+                fallback = Image.new("RGB", ((tx1-tx0+1)*256, (ty1-ty0+1)*256), "#14251d")
+                d = ImageDraw.Draw(fallback)
+                for x in range(0, fallback.width, 256):
+                    d.line((x, 0, x, fallback.height), fill="#294536")
+                for y in range(0, fallback.height, 256):
+                    d.line((0, y, fallback.width, y), fill="#294536")
+                def apply_error_fallback():
+                    if not win.winfo_exists():
+                        return
+                    state["base"] = fallback
+                    state["map_origin"] = (0.0, 0.0, scale, tx0, ty0)
+                    state["ready"] = True
+                    draw_map()
+                    note.configure(
+                        text=f"Подложка не загрузилась ({type(exc).__name__}: {exc}). "
+                             "Показана локальная схема с сундуками; проверь интернет и повтори запуск."
+                    )
+                win.after(0, apply_error_fallback)
+
         def set_player_position_from_click(event):
             if not state["placing_player"]:
                 return "break"
