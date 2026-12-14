@@ -1,0 +1,913 @@
+import csv
+import json
+import math
+import os
+import sqlite3
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import webbrowser
+import threading
+import urllib.request
+
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = None
+    ImageTk = None
+
+APP_NAME = "Genshin Chest Hunter"
+DB_DIR = os.path.join(os.getenv("APPDATA") or os.path.expanduser("~"), "GenshinChestHunter")
+DB_PATH = os.path.join(DB_DIR, "chests.sqlite3")
+
+# Regions are separated from the chest database so new regions can be added later.
+REGIONS = {
+    "Мондштадт": ["Город Мондштадт", "Долина Рассвета и Вольфендом", "Горы Светлой Короны", "Озеро Сидра", "Шепчущий лес", "Озеро Звездопадов", "Утёс Звездолова", "Горы Буревестника", "Мыс Веры", "Храм Тысячи ветров", "Спрингвейл", "Винокурня «Рассвет»", "Вольфендом", "Долина ветров", "Ущелье Дадаупа", "Мыс Клятв", "Пляж Сокола", "Риф Маска", "Логово Ужаса Бури", "Утёс Светлой Короны", "Драконий хребет", "Не распределён"],
+    "Ли Юэ": ["Гавань Ли Юэ", "Долина Бишуй", "Устье реки Цюнцзи", "Облачное море", "Предместье Лиша", "Разлом", "Не распределён"],
+    "Инадзума": ["Остров Наруками", "Каннадзука", "Ясиори", "Ватацуми", "Сэйрай", "Цуруми", "Энканомия", "Не распределён"],
+    "Сумеру": ["Лес Авидья", "Долина Ардрави", "Земля Ашаван", "Джунгли Локапал", "Пустыня Колоннад", "Пустыня Хадрамавет", "Гавирех Ладжавард", "Царство Фарахкерт", "Не распределён"],
+    "Фонтейн": ["Судебный округ Фонтейна", "Берега Белло", "Район Берилл", "Район Кур-де-Фонтейн", "Море древности", "Не распределён"],
+    "Натлан": ["Долина Теквемекан", "Потомки Крон", "Народ Родников", "Клан Цветочного Пера", "Священная гора Теночциток", "Атокпан", "Не распределён"],
+    "Нод-Край": ["Нод-Край", "Не распределён"],
+    "Снежная": ["Снежная", "Не распределён"],
+}
+
+# Area IDs from the map-data repository's data/areas.json.
+AREA_TO_REGION = {1: "Мондштадт", 2: "Ли Юэ", 3: "Инадзума", 4: "Сумеру",
+                  8: "Фонтейн", 11: "Натлан", 13: "Нод-Край", 16: "Снежная"}
+MAP_DATA_BASE = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/teyvat/"
+MAP_AREAS_URL = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/areas.json"
+MAP_LOCATIONS_URL = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/teyvat/locations.json"
+
+# Russian names for Mondstadt map locations in the public map snapshot.
+MONDSTADT_LOCATION_NAMES = {
+    "坠星山谷": "Долина Звёздопадов", "蒙德城": "Город Мондштадт",
+    "果酒湖": "Озеро Сидра", "低语森林": "Шепчущий лес",
+    "星落湖": "Озеро Звездопадов", "摘星崖": "Утёс Звездолова",
+    "望风山地": "Горы Буревестника", "望风角": "Мыс Веры",
+    "千风神殿": "Храм Тысячи ветров", "苍风高地": "Долина Рассвета и Вольфендом",
+    "清泉镇": "Спрингвейл", "晨曦酒庄": "Винокурня «Рассвет»",
+    "奔狼领": "Вольфендом", "风啸山坡": "Нагорье ревущих ветров",
+    "风起地": "Долина ветров", "达达乌帕谷": "Ущелье Дадаупа",
+    "誓言岬": "Мыс Клятв", "鹰翔海滩": "Пляж Сокола",
+    "马斯克礁": "Риф Маска", "明冠山地": "Горы Светлой Короны",
+    "风龙废墟": "Логово Ужаса Бури", "明冠峡": "Утёс Светлой Короны",
+    "龙脊雪山": "Драконий хребет",
+}
+CHEST_LABEL_TYPES = {17: "Обычный", 44: "Богатый", 45: "Драгоценный", 46: "Роскошный", 269: "Удивительный"}
+
+CHEST_TYPES = ["Обычный", "Богатый", "Драгоценный", "Роскошный", "Удивительный"]
+STATUSES = ["Не проверен", "Не собран", "Собран", "Проверить"]
+
+def ensure_db():
+    os.makedirs(DB_DIR, exist_ok=True)
+    con = sqlite3.connect(DB_PATH)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS chests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            region TEXT NOT NULL,
+            subregion TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            chest_type TEXT NOT NULL DEFAULT 'Обычный',
+            status TEXT NOT NULL DEFAULT 'Не проверен',
+            x REAL,
+            y REAL,
+            notes TEXT DEFAULT '',
+            source TEXT DEFAULT ''
+        )
+    """)
+    # Migration: external_id keeps imported map points unique across repeated updates.
+    columns = {row[1] for row in con.execute("PRAGMA table_info(chests)")}
+    if "external_id" not in columns:
+        con.execute("ALTER TABLE chests ADD COLUMN external_id TEXT")
+    if "area_id" not in columns:
+        con.execute("ALTER TABLE chests ADD COLUMN area_id INTEGER")
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_chests_external_id ON chests(external_id)")
+    con.commit()
+    con.close()
+
+def build_location_index(location_rows):
+    """Return Mondstadt map rectangles, including nested named subareas."""
+    entries = []
+    def visit(node, inherited_area=None, parent_name=None, depth=0):
+        area_id = node.get("areaId", inherited_area)
+        bounds = node.get("bounds")
+        if area_id == 1 and isinstance(bounds, list) and len(bounds) == 4:
+            entries.append({
+                "bounds": tuple(float(v) for v in bounds),
+                "name": MONDSTADT_LOCATION_NAMES.get(node.get("name", "")),
+                "parent": parent_name,
+                "depth": depth,
+                "area": abs((float(bounds[2])-float(bounds[0])) * (float(bounds[3])-float(bounds[1]))),
+            })
+        next_parent = node.get("name", parent_name) if node.get("areaId") == 1 else parent_name
+        for child in node.get("children", []) or []:
+            visit(child, area_id, next_parent, depth + 1)
+    for row in location_rows:
+        visit(row)
+    return entries
+
+def find_mondstadt_subregion(x, y, location_index):
+    """Pick the smallest official map rectangle containing the chest point."""
+    matches = []
+    for item in location_index:
+        left, top, right, bottom = item["bounds"]
+        if left <= x <= right and top <= y <= bottom:
+            matches.append(item)
+    if not matches:
+        return "Не распределён"
+    # The smallest rectangle is the most specific named place.
+    matches.sort(key=lambda item: (item["area"], -item["depth"]))
+    for item in matches:
+        if item["name"]:
+            return item["name"]
+    return "Не распределён"
+
+
+class ChestHunter(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Genshin Chest Hunter — Тейват")
+        self.geometry("1180x760")
+        self.minsize(980, 640)
+        self.configure(bg="#07110d")
+        self.region = tk.StringVar(value="Мондштадт")
+        self.subregion = tk.StringVar(value="Все участки")
+        self.filter_status = tk.StringVar(value="Все статусы")
+        self.filter_type = tk.StringVar(value="Все типы")
+        self.search = tk.StringVar()
+        self._style()
+        self._build()
+        self.on_region()  # Initialize the area dropdown on first launch.
+        self.refresh()
+
+    def _style(self):
+        s = ttk.Style(self)
+        try:
+            s.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        # Dark graphite + emerald palette
+        bg = "#07110d"
+        panel = "#101d17"
+        panel2 = "#16271e"
+        green = "#39d98a"
+        green_dark = "#16734a"
+        text = "#e5f5eb"
+        muted = "#91aa9a"
+        border = "#294536"
+
+        s.configure(".", font=("Segoe UI", 10), background=bg, foreground=text)
+        s.configure("TFrame", background=bg)
+        s.configure("TLabelframe", background=bg, foreground=green, bordercolor=border)
+        s.configure("TLabelframe.Label", background=bg, foreground=green, font=("Segoe UI", 10, "bold"))
+        s.configure("TLabel", background=bg, foreground=text)
+        s.configure("Header.TLabel", font=("Segoe UI", 21, "bold"), foreground=green, background=bg)
+        s.configure("Muted.TLabel", font=("Segoe UI", 10), foreground=muted, background=bg)
+        s.configure("Stat.TLabel", font=("Segoe UI", 13, "bold"), foreground=green, background=panel, padding=10)
+
+        s.configure("TButton", font=("Segoe UI", 10, "bold"), padding=8,
+                    background=panel2, foreground=text, bordercolor=border)
+        s.map("TButton",
+              background=[("active", green_dark), ("pressed", green_dark)],
+              foreground=[("active", "#ffffff"), ("pressed", "#ffffff")])
+
+        s.configure("TEntry", fieldbackground=panel, foreground=text,
+                    insertcolor=green, bordercolor=border)
+        s.configure("TCombobox", fieldbackground=panel, background=panel2,
+                    foreground=text, arrowcolor=green, bordercolor=border)
+        s.map("TCombobox", fieldbackground=[("readonly", panel)],
+              foreground=[("readonly", text)], background=[("active", green_dark)])
+
+        s.configure("Treeview", rowheight=30, font=("Segoe UI", 10),
+                    background=panel, fieldbackground=panel, foreground=text,
+                    bordercolor=border)
+        s.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"),
+                    background=green_dark, foreground="#ffffff", relief="flat")
+        s.map("Treeview", background=[("selected", "#205c3e")],
+              foreground=[("selected", "#ffffff")])
+    def _build(self):
+        top = ttk.Frame(self, padding=(18, 14))
+        top.pack(fill="x")
+        ttk.Label(top, text="GENSHIN CHEST HUNTER", style="Header.TLabel").pack(anchor="w")
+        ttk.Label(top, text="Единая база сундуков Тейвата • отдельный прогресс каждого региона", style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+
+        selector = ttk.LabelFrame(self, text="Регион и участок", padding=10)
+        selector.pack(fill="x", padx=18, pady=(0, 10))
+        ttk.Label(selector, text="Регион:").pack(side="left")
+        self.region_box = ttk.Combobox(selector, textvariable=self.region, values=list(REGIONS), state="readonly", width=18)
+        self.region_box.pack(side="left", padx=(6, 18))
+        self.region_box.bind("<<ComboboxSelected>>", self.on_region)
+        ttk.Label(selector, text="Участок:").pack(side="left")
+        self.sub_box = ttk.Combobox(selector, textvariable=self.subregion, state="readonly", width=28)
+        self.sub_box.pack(side="left", padx=6)
+        self.sub_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Button(selector, text="Открыть интерактивную карту", command=self.open_map).pack(side="right")
+        ttk.Button(selector, text="Загрузить базу карты", command=self.import_official_data).pack(side="right", padx=8)
+
+        stats = ttk.Frame(self)
+        stats.pack(fill="x", padx=18, pady=(0, 10))
+        self.stat_total = ttk.Label(stats, text="Всего: 0", style="Stat.TLabel")
+        self.stat_done = ttk.Label(stats, text="Собрано: 0", style="Stat.TLabel")
+        self.stat_left = ttk.Label(stats, text="Осталось: 0", style="Stat.TLabel")
+        self.stat_pct = ttk.Label(stats, text="Прогресс: 0%", style="Stat.TLabel")
+        for w in (self.stat_total, self.stat_done, self.stat_left, self.stat_pct):
+            w.pack(side="left", padx=(0, 8), fill="x", expand=True)
+
+        filters = ttk.Frame(self, padding=(18, 0, 18, 8))
+        filters.pack(fill="x")
+        ttk.Label(filters, text="Статус:").pack(side="left")
+        status_box = ttk.Combobox(filters, textvariable=self.filter_status, values=["Все статусы"] + STATUSES, state="readonly", width=15)
+        status_box.pack(side="left", padx=5)
+        status_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Label(filters, text="Тип:").pack(side="left", padx=(12, 0))
+        type_box = ttk.Combobox(filters, textvariable=self.filter_type, values=["Все типы"] + CHEST_TYPES, state="readonly", width=15)
+        type_box.pack(side="left", padx=5)
+        type_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Label(filters, text="Поиск:").pack(side="left", padx=(12, 0))
+        search_entry = ttk.Entry(filters, textvariable=self.search, width=24)
+        search_entry.pack(side="left", padx=5)
+        search_entry.bind("<KeyRelease>", lambda e: self.refresh())
+
+        table_frame = ttk.Frame(self, padding=(18, 0, 18, 8))
+        table_frame.pack(fill="both", expand=True)
+        cols = ("id", "name", "subregion", "type", "status", "coords", "notes")
+        self.table = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="browse")
+        headings = {"id":"ID", "name":"Сундук / ориентир", "subregion":"Участок", "type":"Тип", "status":"Статус", "coords":"Координаты карты", "notes":"Заметки"}
+        widths = {"id":55, "name":250, "subregion":180, "type":130, "status":130, "coords":140, "notes":250}
+        for c in cols:
+            self.table.heading(c, text=headings[c])
+            self.table.column(c, width=widths[c], anchor="w")
+        self.table.column("id", anchor="center")
+        self.table.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
+        scroll.pack(side="right", fill="y")
+        self.table.configure(yscrollcommand=scroll.set)
+        self.table.tag_configure("done", foreground="#55e69a")
+        self.table.tag_configure("left", foreground="#f2bd62")
+        self.table.tag_configure("check", foreground="#79b8ff")
+
+        # Two action rows prevent controls from being clipped on narrower screens.
+        actions = ttk.Frame(self, padding=(18, 4, 18, 8))
+        actions.pack(fill="x")
+        actions_top = ttk.Frame(actions)
+        actions_top.pack(fill="x", pady=(0, 5))
+        actions_bottom = ttk.Frame(actions)
+        actions_bottom.pack(fill="x")
+
+        ttk.Button(actions_top, text="+ Добавить точку", command=self.add_chest).pack(side="left", padx=(0, 6))
+        ttk.Button(actions_top, text="Изменить", command=self.edit_chest).pack(side="left", padx=6)
+        ttk.Button(actions_top, text="Отметить собранным", command=self.mark_done).pack(side="left", padx=6)
+        ttk.Button(actions_top, text="Удалить", command=self.delete_chest).pack(side="left", padx=6)
+        ttk.Button(actions_top, text="Карта сундуков", command=self.open_chest_map).pack(side="left", padx=6)
+        ttk.Button(actions_top, text="Проверка экрана", command=self.open_screen_check).pack(side="left", padx=6)
+
+        ttk.Button(actions_bottom, text="Построить порядок обхода", command=self.route_order).pack(side="left", padx=(0, 6))
+        ttk.Button(actions_bottom, text="Экспорт CSV", command=self.export_csv).pack(side="right", padx=6)
+        ttk.Button(actions_bottom, text="Импорт CSV", command=self.import_csv).pack(side="right", padx=6)
+
+        footer = ttk.Label(self, text="Источник координат: снимок официальной интерактивной карты HoYoverse. Импортируй базу кнопкой «Загрузить базу карты».", style="Muted.TLabel")
+        footer.pack(anchor="w", padx=20, pady=(0, 10))
+
+    def db(self):
+        return sqlite3.connect(DB_PATH)
+
+    def on_region(self, _=None):
+        opts = ["Все участки"] + REGIONS.get(self.region.get(), [])
+        self.sub_box["values"] = opts
+        self.subregion.set("Все участки")
+        self.refresh()
+
+    def open_map(self):
+        webbrowser.open("https://act.hoyolab.com/ys/app/interactive-map/index.html")
+
+    def import_official_data(self):
+        """Download official interactive-map snapshots and import chest markers.
+
+        Existing statuses are preserved when the same upstream point ID is seen again.
+        This imports chest markers from the main Teyvat map; separate underground maps
+        are intentionally not mixed into the same coordinate space.
+        """
+        if not messagebox.askyesno(
+            "Загрузка базы сундуков",
+            "Загрузить актуальные данные сундуков из открытого снимка официальной интерактивной карты?\n\n"
+            "Повторный импорт обновит координаты, но сохранит твои статусы «Собран».\n"
+            "Для загрузки требуется подключение к интернету."
+        ):
+            return
+        self.import_button_state = []
+        for child in self.winfo_children():
+            pass
+        messagebox.showinfo("Загрузка", "Загрузка началась. Это может занять некоторое время.")
+        threading.Thread(target=self._download_and_import, daemon=True).start()
+
+    def _download_json(self, url):
+        request = urllib.request.Request(url, headers={"User-Agent": "GenshinChestHunter/1.0"})
+        with urllib.request.urlopen(request, timeout=45) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def _download_and_import(self):
+        try:
+            labels = self._download_json(MAP_DATA_BASE + "labels.json")
+            areas = self._download_json(MAP_AREAS_URL)
+            locations = self._download_json(MAP_LOCATIONS_URL)
+            mondstadt_locations = build_location_index(locations)
+            area_names = {int(a["id"]): a.get("name", "") for a in areas}
+            chest_names = {}
+            def walk(nodes):
+                for node in nodes:
+                    node_id = int(node.get("id", -1))
+                    if node_id in CHEST_LABEL_TYPES:
+                        chest_names[node_id] = CHEST_LABEL_TYPES[node_id]
+                    for child in node.get("children", []) or []:
+                        walk([child])
+            walk(labels)
+
+            points_url = MAP_DATA_BASE + "points.json"
+            request = urllib.request.Request(points_url, headers={"User-Agent": "GenshinChestHunter/1.0"})
+            with urllib.request.urlopen(request, timeout=90) as response:
+                raw = response.read().decode("utf-8")
+            # points.json is JSON Lines in the upstream snapshot; accept a JSON array too.
+            stripped = raw.strip()
+            if stripped.startswith("["):
+                point_rows = json.loads(stripped)
+            else:
+                point_rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+            imported = 0
+            skipped = 0
+            con = self.db()
+            try:
+                for point in point_rows:
+                    label_id = int(point.get("labelId", -1))
+                    area_id = int(point.get("areaId", 0) or 0)
+                    region_name = AREA_TO_REGION.get(area_id)
+                    if label_id not in chest_names or not region_name:
+                        skipped += 1
+                        continue
+                    if point.get("x") is None or point.get("y") is None or point.get("id") is None:
+                        skipped += 1
+                        continue
+                    external_id = str(point["id"])
+                    area_name = area_names.get(area_id, "")
+                    subregion = find_mondstadt_subregion(float(point["x"]), float(point["y"]), mondstadt_locations) if region_name == "Мондштадт" else "Не распределён"
+                    display_name = f"Сундук #{external_id}"
+                    note = "Точка из снимка официальной интерактивной карты"
+                    con.execute("""
+                        INSERT INTO chests
+                            (region, subregion, name, chest_type, status, x, y, notes, source, external_id, area_id)
+                        VALUES (?, ?, ?, ?, 'Не собран', ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(external_id) DO UPDATE SET
+                            region=excluded.region,
+                            subregion=excluded.subregion,
+                            name=excluded.name,
+                            chest_type=excluded.chest_type,
+                            x=excluded.x,
+                            y=excluded.y,
+                            notes=excluded.notes,
+                            source=excluded.source,
+                            area_id=excluded.area_id
+                    """, (region_name, subregion, display_name, chest_names[label_id],
+                          float(point["x"]), float(point["y"]), note,
+                          "kxxoling/genshin-map-data (official map snapshot)", external_id, area_id))
+                    imported += 1
+                con.commit()
+            finally:
+                con.close()
+            self.after(0, lambda: self._import_finished(imported, skipped, None))
+        except Exception as exc:
+            self.after(0, lambda error=str(exc): self._import_finished(0, 0, error))
+
+    def _import_finished(self, imported, skipped, error):
+        self.refresh()
+        if error:
+            messagebox.showerror("Ошибка загрузки базы", "Не удалось загрузить данные карты:\n" + error)
+        else:
+            messagebox.showinfo(
+                "Импорт завершён",
+                f"Обработано и добавлено/обновлено сундуков: {imported}\n"
+                f"Пропущено точек других типов или без региона: {skipped}\n\n"
+                "Для Мондштадта участки определяются по официальным прямоугольникам карты. Статусы ранее импортированных сундуков сохранены."
+            )
+
+    def rows(self):
+        con = self.db()
+        q = "SELECT id,name,subregion,chest_type,status,x,y,notes FROM chests WHERE region=?"
+        args = [self.region.get()]
+        if self.subregion.get() != "Все участки":
+            q += " AND subregion=?"; args.append(self.subregion.get())
+        if self.filter_status.get() != "Все статусы":
+            q += " AND status=?"; args.append(self.filter_status.get())
+        if self.filter_type.get() != "Все типы":
+            q += " AND chest_type=?"; args.append(self.filter_type.get())
+        if self.search.get().strip():
+            q += " AND (name LIKE ? OR notes LIKE ?)"; term = "%" + self.search.get().strip() + "%"
+            args.extend([term, term])
+        q += " ORDER BY subregion,name"
+        result = con.execute(q, args).fetchall()
+        con.close()
+        return result
+
+    def refresh(self):
+        if not hasattr(self, "table"): return
+        for item in self.table.get_children(): self.table.delete(item)
+        rows = self.rows()
+        for r in rows:
+            x, y = r[5], r[6]
+            coords = f"{x:g}, {y:g}" if x is not None and y is not None else "не заданы"
+            tag = "done" if r[4] == "Собран" else ("check" if r[4] == "Проверить" else "left")
+            self.table.insert("", "end", values=(r[0],r[1],r[2],r[3],r[4],coords,r[7]), tags=(tag,))
+        con = self.db()
+        total, done = con.execute("SELECT COUNT(*), SUM(CASE WHEN status='Собран' THEN 1 ELSE 0 END) FROM chests WHERE region=?", (self.region.get(),)).fetchone()
+        con.close()
+        done = done or 0
+        left = total - done
+        pct = round(done * 100 / total) if total else 0
+        self.stat_total.config(text=f"Всего: {total}")
+        self.stat_done.config(text=f"Собрано: {done}")
+        self.stat_left.config(text=f"Не собрано/не проверено: {left}")
+        self.stat_pct.config(text=f"Прогресс: {pct}%")
+
+    def selected_id(self):
+        sel = self.table.selection()
+        if not sel:
+            messagebox.showinfo("Выбор сундука", "Сначала выбери сундук в списке.")
+            return None
+        return int(self.table.item(sel[0], "values")[0])
+
+    def chest_dialog(self, title, initial=None):
+        win = tk.Toplevel(self)
+        win.title(title); win.transient(self); win.grab_set(); win.resizable(False, False)
+        fields = {}
+        labels = [("Название / ориентир","name"),("Участок","subregion"),("Тип сундука","chest_type"),("Статус","status"),("Координата X","x"),("Координата Y","y"),("Заметки","notes"),("Источник данных","source")]
+        for i,(label,key) in enumerate(labels):
+            ttk.Label(win,text=label).grid(row=i,column=0,sticky="w",padx=10,pady=5)
+            if key == "subregion":
+                w=ttk.Combobox(win,values=REGIONS[self.region.get()],state="readonly",width=34)
+            elif key == "chest_type":
+                w=ttk.Combobox(win,values=CHEST_TYPES,state="readonly",width=34)
+            elif key == "status":
+                w=ttk.Combobox(win,values=STATUSES,state="readonly",width=34)
+            else:
+                w=ttk.Entry(win,width=37)
+            w.grid(row=i,column=1,padx=10,pady=5)
+            default = {"name":"","subregion":self.subregion.get() if self.subregion.get()!="Все участки" else REGIONS[self.region.get()][0],"chest_type":"Обычный","status":"Не проверен","x":"","y":"","notes":"","source":""}
+            val = initial.get(key) if initial else default[key]
+            if isinstance(w, ttk.Combobox): w.set(val or default[key])
+            else: w.insert(0, "" if val is None else str(val))
+            fields[key]=w
+        result={}
+        def save():
+            for key,w in fields.items():
+                result[key]=w.get().strip()
+            if not result["name"]:
+                messagebox.showerror("Ошибка","Укажи название или ориентир.",parent=win); return
+            for key in ("x","y"):
+                if result[key]:
+                    try: result[key]=float(result[key].replace(",","."))
+                    except ValueError:
+                        messagebox.showerror("Ошибка",f"Координата {key.upper()} должна быть числом.",parent=win); return
+                else: result[key]=None
+            win.destroy()
+        btn=ttk.Button(win,text="Сохранить",command=save)
+        btn.grid(row=len(labels),column=1,sticky="e",padx=10,pady=12)
+        self.wait_window(win)
+        return result if result else None
+
+    def add_chest(self):
+        data=self.chest_dialog("Добавить точку")
+        if not data: return
+        con=self.db()
+        con.execute("INSERT INTO chests(region,subregion,name,chest_type,status,x,y,notes,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (self.region.get(),data["subregion"],data["name"],data["chest_type"],data["status"],data["x"],data["y"],data["notes"],data["source"]))
+        con.commit(); con.close(); self.refresh()
+
+    def edit_chest(self):
+        cid=self.selected_id()
+        if cid is None: return
+        con=self.db(); row=con.execute("SELECT name,subregion,chest_type,status,x,y,notes,source FROM chests WHERE id=?",(cid,)).fetchone(); con.close()
+        keys=["name","subregion","chest_type","status","x","y","notes","source"]
+        data=self.chest_dialog("Изменить точку",dict(zip(keys,row)))
+        if not data:return
+        con=self.db(); con.execute("UPDATE chests SET subregion=?,name=?,chest_type=?,status=?,x=?,y=?,notes=?,source=? WHERE id=?",
+            (data["subregion"],data["name"],data["chest_type"],data["status"],data["x"],data["y"],data["notes"],data["source"],cid))
+        con.commit(); con.close(); self.refresh()
+
+    def mark_done(self):
+        cid=self.selected_id()
+        if cid is None:return
+        con=self.db(); con.execute("UPDATE chests SET status='Собран' WHERE id=?",(cid,)); con.commit(); con.close(); self.refresh()
+
+    def delete_chest(self):
+        cid=self.selected_id()
+        if cid is None:return
+        if messagebox.askyesno("Удалить точку","Удалить выбранную запись?"):
+            con=self.db(); con.execute("DELETE FROM chests WHERE id=?",(cid,)); con.commit(); con.close(); self.refresh()
+
+    def import_csv(self):
+        path=filedialog.askopenfilename(filetypes=[("CSV","*.csv")])
+        if not path:return
+        count=0
+        try:
+            with open(path,"r",encoding="utf-8-sig",newline="") as f:
+                reader=csv.DictReader(f)
+                required={"region","subregion","name","chest_type","status"}
+                if not required.issubset(set(reader.fieldnames or [])):
+                    raise ValueError("В CSV не хватает обязательных колонок: "+", ".join(sorted(required)))
+                con=self.db()
+                for r in reader:
+                    region=r.get("region","").strip()
+                    if region not in REGIONS: continue
+                    x=float(r["x"]) if r.get("x","").strip() else None
+                    y=float(r["y"]) if r.get("y","").strip() else None
+                    con.execute("INSERT INTO chests(region,subregion,name,chest_type,status,x,y,notes,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (region,r.get("subregion",""),r.get("name",""),r.get("chest_type","Обычный"),r.get("status","Не проверен"),x,y,r.get("notes",""),r.get("source","")))
+                    count+=1
+                con.commit();con.close()
+            self.refresh();messagebox.showinfo("Импорт завершён",f"Добавлено записей: {count}")
+        except Exception as e: messagebox.showerror("Ошибка импорта",str(e))
+
+    def export_csv(self):
+        path=filedialog.asksaveasfilename(defaultextension=".csv",filetypes=[("CSV","*.csv")],initialfile=f"{self.region.get()}_chests.csv")
+        if not path:return
+        con=self.db()
+        rows=con.execute("SELECT region,subregion,name,chest_type,status,x,y,notes,source FROM chests WHERE region=?",(self.region.get(),)).fetchall()
+        con.close()
+        headers=["region","subregion","name","chest_type","status","x","y","notes","source"]
+        with open(path,"w",encoding="utf-8-sig",newline="") as f:
+            w=csv.writer(f);w.writerow(headers);w.writerows(rows)
+        messagebox.showinfo("Экспорт",f"Сохранено записей: {len(rows)}")
+
+
+    def open_chest_map(self):
+        """Show chest markers over official Teyvat map tiles (Mondstadt supported)."""
+        if Image is None:
+            messagebox.showerror(
+                "Не найден Pillow",
+                "Для отображения настоящей карты нужен пакет Pillow.\n"
+                "Добавь Pillow из requirements.txt в сборку и пересобери приложение."
+            )
+            return
+
+        con = self.db()
+        query = """SELECT id, name, subregion, chest_type, status, x, y
+                   FROM chests WHERE region=? AND x IS NOT NULL AND y IS NOT NULL"""
+        args = [self.region.get()]
+        if self.subregion.get() != "Все участки":
+            query += " AND subregion=?"
+            args.append(self.subregion.get())
+        query += " ORDER BY id"
+        rows = con.execute(query, args).fetchall()
+        con.close()
+        if not rows:
+            messagebox.showinfo("Карта сундуков", "Для выбранного региона или участка пока нет точек с координатами.")
+            return
+        if self.region.get() != "Мондштадт":
+            messagebox.showinfo(
+                "Карта региона",
+                "Подложка настоящей карты сейчас подключается для Мондштадта. "
+                "Для остальных регионов пока доступна координатная схема."
+            )
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Карта сундуков — " + self.region.get())
+        win.geometry("1120x780")
+        win.minsize(760, 560)
+        win.configure(bg="#07110d")
+
+        header = ttk.Frame(win, padding=(12, 9))
+        header.pack(fill="x")
+        ttk.Label(header, text="Карта сундуков — Мондштадт", font=("Segoe UI", 15, "bold")).pack(side="left")
+        ttk.Label(header, text=f"Точек: {len(rows)}  •  Участок: {self.subregion.get()}").pack(side="right")
+        note = ttk.Label(
+            win,
+            text="Настоящая подложка официальной интерактивной карты. Перетаскивай карту мышью; колёсико меняет масштаб.",
+            wraplength=1050
+        )
+        note.pack(anchor="w", padx=14, pady=(0, 6))
+
+        canvas_frame = tk.Frame(win, bg="#07110d", padx=8, pady=4)
+        canvas_frame.pack(fill="both", expand=True)
+        canvas = tk.Canvas(canvas_frame, bg="#0b1812", highlightthickness=1, highlightbackground="#294536")
+        canvas.pack(fill="both", expand=True)
+        details = ttk.Label(win, text="Нажми на точку, чтобы посмотреть сведения о сундуке.", padding=(12, 7))
+        details.pack(fill="x")
+        controls = ttk.Frame(win, padding=(10, 4, 10, 10))
+        controls.pack(fill="x")
+        ttk.Label(controls, text="● Несобранный", foreground="#f06b62").pack(side="left", padx=8)
+        ttk.Label(controls, text="● Собран", foreground="#39d98a").pack(side="left", padx=8)
+        ttk.Label(controls, text="● Проверить", foreground="#79b8ff").pack(side="left", padx=8)
+        ttk.Button(controls, text="Построить маршрут", command=lambda: build_map_route()).pack(side="right", padx=(6, 0))
+        ttk.Button(controls, text="Отметить выбранный собранным", command=lambda: mark_selected_done()).pack(side="right")
+
+        state = {"selected": None, "photo": None, "base": None, "map_origin": None,
+                 "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0, "drag": None, "ready": False,
+                 "route": [], "route_visible": False}
+        point_items = {}
+        tile_cache_dir = os.path.join(DB_DIR, "map_tiles")
+        os.makedirs(tile_cache_dir, exist_ok=True)
+        meta_url = "https://raw.githubusercontent.com/kxxoling/genshin-map-data/main/data/teyvat/meta.json"
+
+        def load_map_tiles():
+            try:
+                req = urllib.request.Request(meta_url, headers={"User-Agent": "GenshinChestHunter/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    meta = json.loads(response.read().decode("utf-8"))
+                zoom_level = -2
+                scale = 2 ** zoom_level
+                origin_x, origin_y = meta["origin"]
+                xs = [float(r[5]) for r in rows]
+                ys = [float(r[6]) for r in rows]
+                # Add a little surrounding terrain around the selected chest cloud.
+                min_px = (min(xs) + origin_x - 420) * scale
+                max_px = (max(xs) + origin_x + 420) * scale
+                min_py = (min(ys) + origin_y - 420) * scale
+                max_py = (max(ys) + origin_y + 420) * scale
+                tx0, tx1 = int(min_px // 256), int(max_px // 256)
+                ty0, ty1 = int(min_py // 256), int(max_py // 256)
+                suffix = ("N" if zoom_level < 0 else "P") + str(abs(zoom_level))
+                version = meta["mapVersion"]
+                base_url = f"https://act-webstatic.mihoyo.com/ys-map-op/map/{meta['mapId']}/{version}"
+                tile_paths = {}
+                for ty in range(ty0, ty1 + 1):
+                    for tx in range(tx0, tx1 + 1):
+                        filename = f"{tx}_{ty}_{suffix}.webp"
+                        path = os.path.join(tile_cache_dir, filename)
+                        if not os.path.exists(path) or os.path.getsize(path) < 100:
+                            url = f"{base_url}/{filename}"
+                            req = urllib.request.Request(url, headers={
+                                "User-Agent": "Mozilla/5.0 GenshinChestHunter/1.0",
+                                "Referer": "https://act.hoyolab.com/"
+                            })
+                            with urllib.request.urlopen(req, timeout=30) as response:
+                                data = response.read()
+                            if not data.startswith(b"RIFF") or data[8:12] != b"WEBP":
+                                raise ValueError(f"Сервер вернул не WebP для тайла {filename}")
+                            with open(path, "wb") as f:
+                                f.write(data)
+                        tile_paths[(tx, ty)] = path
+                mosaic = Image.new("RGBA", ((tx1-tx0+1)*256, (ty1-ty0+1)*256), (12, 24, 18, 255))
+                for (tx, ty), path in tile_paths.items():
+                    try:
+                        tile = Image.open(path).convert("RGBA")
+                        if tile.size != (256, 256):
+                            tile = tile.resize((256, 256))
+                        mosaic.alpha_composite(tile, ((tx-tx0)*256, (ty-ty0)*256))
+                    except Exception:
+                        continue
+                state["base"] = mosaic
+                state["map_origin"] = (origin_x, origin_y, scale, tx0, ty0)
+                state["ready"] = True
+                win.after(0, draw_map)
+            except Exception as exc:
+                win.after(0, lambda err=str(exc): messagebox.showerror(
+                    "Не удалось загрузить карту",
+                    "Не получилось загрузить подложку официальной карты. Проверь интернет-соединение и повтори запуск.\n\n" + err,
+                    parent=win
+                ))
+
+        def draw_map(_event=None):
+            if not state["ready"] or state["base"] is None:
+                return
+            canvas.delete("all")
+            point_items.clear()
+            width = max(canvas.winfo_width(), 500)
+            height = max(canvas.winfo_height(), 350)
+            base = state["base"]
+            fit = min((width-30)/base.width, (height-30)/base.height)
+            display_scale = fit * state["zoom"]
+            image = base.resize((max(1, int(base.width*display_scale)), max(1, int(base.height*display_scale))), Image.Resampling.LANCZOS)
+            state["photo"] = ImageTk.PhotoImage(image)
+            ox = (width-image.width)/2 + state["pan_x"]
+            oy = (height-image.height)/2 + state["pan_y"]
+            canvas.create_image(ox, oy, image=state["photo"], anchor="nw", tags=("map_image",))
+            origin_x, origin_y, map_scale, tx0, ty0 = state["map_origin"]
+
+            def to_canvas(point):
+                return (
+                    ((float(point[5]) + origin_x) * map_scale - tx0 * 256) * display_scale + ox,
+                    ((float(point[6]) + origin_y) * map_scale - ty0 * 256) * display_scale + oy,
+                )
+
+            # Draw a suggested route beneath the chest markers.
+            if state["route_visible"] and len(state["route"]) > 1:
+                route_coords = []
+                for route_row in state["route"]:
+                    route_coords.extend(to_canvas(route_row))
+                canvas.create_line(*route_coords, fill="#39d98a", width=2, dash=(7, 4),
+                                   smooth=False, tags=("route_line",))
+                for number, route_row in enumerate(state["route"][:60], 1):
+                    rx, ry = to_canvas(route_row)
+                    canvas.create_oval(rx-8, ry-8, rx+8, ry+8, fill="#123d2a",
+                                       outline="#b5ffd6", width=1, tags=("route_number",))
+                    canvas.create_text(rx, ry, text=str(number), fill="#ffffff",
+                                       font=("Segoe UI", 7, "bold"), tags=("route_number",))
+
+            for row in rows:
+                cid, name, subregion, chest_type, status, x, y = row
+                mx = ((float(x)+origin_x)*map_scale - tx0*256) * display_scale + ox
+                my = ((float(y)+origin_y)*map_scale - ty0*256) * display_scale + oy
+                color = "#39d98a" if status == "Собран" else ("#79b8ff" if status == "Проверить" else "#f06b62")
+                radius = max(3, min(7, 4*state["zoom"]))
+                if state["selected"] == cid:
+                    canvas.create_oval(mx-9, my-9, mx+9, my+9, outline="#ffffff", width=2)
+                item = canvas.create_oval(mx-radius, my-radius, mx+radius, my+radius,
+                                          fill=color, outline="#07110d", width=1,
+                                          tags=(f"chest_{cid}",))
+                canvas.tag_bind(item, "<Button-1>", lambda event, chest_id=cid: select_point(chest_id))
+                point_items[cid] = item
+
+        def build_map_route():
+            # This is a geometric draft only; it does not account for cliffs, paths,
+            # elevation, combat, teleporters, or the player's current position.
+            remaining = [r for r in rows if r[4] != "Собран" and r[5] is not None and r[6] is not None]
+            if not remaining:
+                messagebox.showinfo("Маршрут", "В выбранном регионе/участке нет несобранных точек с координатами.", parent=win)
+                return
+            center_x = sum(float(r[5]) for r in remaining) / len(remaining)
+            center_y = sum(float(r[6]) for r in remaining) / len(remaining)
+            start_index = min(range(len(remaining)), key=lambda i:
+                               (float(remaining[i][5])-center_x)**2 + (float(remaining[i][6])-center_y)**2)
+            current = remaining.pop(start_index)
+            ordered = [current]
+            while remaining:
+                cx, cy = float(current[5]), float(current[6])
+                next_index = min(range(len(remaining)), key=lambda i:
+                                  (float(remaining[i][5])-cx)**2 + (float(remaining[i][6])-cy)**2)
+                current = remaining.pop(next_index)
+                ordered.append(current)
+            state["route"] = ordered
+            state["route_visible"] = True
+            draw_map()
+
+            route_win = tk.Toplevel(win)
+            route_win.title("Черновой маршрут — " + self.region.get())
+            route_win.geometry("720x560")
+            route_win.configure(bg="#07110d")
+            ttk.Label(route_win, text=f"Точек в маршруте: {len(ordered)}", padding=10).pack(anchor="w")
+            ttk.Label(route_win,
+                      text="Порядок рассчитан по близости координат. Это не игровой навигатор: маршрут не учитывает рельеф, дороги, высоту, препятствия, телепорты и положение персонажа.",
+                      wraplength=680, padding=(10, 0, 10, 8)).pack(anchor="w")
+            route_box = tk.Listbox(route_win, bg="#101d17", fg="#e5f5eb",
+                                   selectbackground="#16734a", font=("Segoe UI", 9))
+            route_box.pack(fill="both", expand=True, padx=10, pady=6)
+            for index, item in enumerate(ordered, 1):
+                route_box.insert("end", f"{index}. {item[1]} — {item[2]} — {item[3]} [{float(item[5]):g}, {float(item[6]):g}]")
+            bottom = ttk.Frame(route_win, padding=10)
+            bottom.pack(fill="x")
+            ttk.Button(bottom, text="Скрыть линию маршрута",
+                       command=lambda: (state.update(route_visible=False), draw_map())).pack(side="left")
+            ttk.Button(bottom, text="Закрыть", command=route_win.destroy).pack(side="right")
+
+        def select_point(chest_id):
+            row = next((r for r in rows if r[0] == chest_id), None)
+            if row is None:
+                return
+            state["selected"] = chest_id
+            details.config(text=f"{row[1]}  |  Участок: {row[2]}  |  Тип: {row[3]}  |  Статус: {row[4]}  |  Координаты: {row[5]:g}, {row[6]:g}")
+            draw_map()
+
+        def mark_selected_done():
+            chest_id = state["selected"]
+            if chest_id is None:
+                messagebox.showinfo("Карта сундуков", "Сначала выбери точку на карте.", parent=win)
+                return
+            con = self.db()
+            con.execute("UPDATE chests SET status='Собран' WHERE id=?", (chest_id,))
+            con.commit()
+            con.close()
+            for i, row in enumerate(rows):
+                if row[0] == chest_id:
+                    rows[i] = row[:4] + ("Собран",) + row[5:]
+                    break
+            self.refresh()
+            select_point(chest_id)
+
+        def zoom_map(event):
+            factor = 1.15 if event.delta > 0 else 1/1.15
+            state["zoom"] = max(0.65, min(5.0, state["zoom"]*factor))
+            draw_map()
+
+        def start_pan(event):
+            state["drag"] = (event.x, event.y, state["pan_x"], state["pan_y"])
+        def move_pan(event):
+            if state["drag"]:
+                sx, sy, px, py = state["drag"]
+                state["pan_x"] = px + event.x - sx
+                state["pan_y"] = py + event.y - sy
+                draw_map()
+        def stop_pan(_event):
+            state["drag"] = None
+
+        canvas.bind("<Configure>", draw_map)
+        canvas.bind("<MouseWheel>", zoom_map)
+        canvas.bind("<Button-4>", lambda e: zoom_map(type("Wheel", (), {"delta": 120})()))
+        canvas.bind("<Button-5>", lambda e: zoom_map(type("Wheel", (), {"delta": -120})()))
+        canvas.bind("<ButtonPress-3>", start_pan)
+        canvas.bind("<B3-Motion>", move_pan)
+        canvas.bind("<ButtonRelease-3>", stop_pan)
+        ttk.Label(win, text="Подложка: официальные тайлы HoYoverse; маркеры и статусы — локальная база программы.", padding=(12, 2)).pack(anchor="w")
+        ttk.Label(win, text="ЛКМ — выбрать сундук • ПКМ + перетаскивание — двигать карту • колёсико — масштаб", padding=(12, 2)).pack(anchor="w")
+        ttk.Label(win, text="", padding=(0, 1)).pack()
+        ttk.Label(win, text="Загрузка карты и тайлов… при первом запуске потребуется интернет.", padding=(12, 4)).pack(anchor="w")
+        threading.Thread(target=load_map_tiles, daemon=True).start()
+
+    def open_screen_check(self):
+        """Capture the game screen after a short countdown for visual calibration."""
+        if Image is None or ImageTk is None:
+            messagebox.showerror(
+                "Не найден Pillow",
+                "Для захвата и просмотра экрана нужен Pillow. "
+                "Добавь pillow в команду установки зависимостей и пересобери приложение."
+            )
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Проверка экрана игры")
+        win.geometry("980x650")
+        win.minsize(720, 480)
+        win.configure(bg="#07110d")
+
+        status = ttk.Label(
+            win,
+            text="Нажми «Сделать снимок», затем за 3 секунды переключись в Genshin Impact.",
+            wraplength=920,
+            padding=12
+        )
+        status.pack(fill="x")
+
+        preview = tk.Label(win, bg="#101d17", fg="#e5f5eb", text="Здесь появится снимок экрана")
+        preview.pack(fill="both", expand=True, padx=12, pady=8)
+
+        image_ref = {"photo": None}
+        closed = {"value": False}
+
+        def capture():
+            if closed["value"]:
+                return
+            try:
+                from PIL import ImageGrab
+                shot = ImageGrab.grab(all_screens=True)
+                original_size = shot.size
+                shot.thumbnail((940, 520), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(shot)
+                image_ref["photo"] = photo
+                preview.configure(image=photo, text="")
+                status.configure(
+                    text=f"Снимок получен: {original_size[0]}×{original_size[1]}. "
+                         "Проверь, что игра видна целиком и мини-карта не обрезана."
+                )
+            except Exception as exc:
+                status.configure(text="Не удалось захватить экран: " + str(exc))
+
+        def countdown(seconds=3):
+            if closed["value"]:
+                return
+            if seconds > 0:
+                status.configure(
+                    text=f"Переключись в Genshin Impact — снимок через {seconds}…"
+                )
+                win.after(1000, lambda: countdown(seconds - 1))
+            else:
+                capture()
+
+        def close_window():
+            closed["value"] = True
+            win.destroy()
+
+        bottom = ttk.Frame(win, padding=10)
+        bottom.pack(fill="x")
+        ttk.Button(
+            bottom, text="Сделать снимок (3 секунды)",
+            command=lambda: countdown(3)
+        ).pack(side="left")
+        ttk.Button(bottom, text="Закрыть", command=close_window).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", close_window)
+
+    def route_order(self):
+        con=self.db()
+        query = "SELECT id,name,subregion,x,y FROM chests WHERE region=? AND status!='Собран' AND x IS NOT NULL AND y IS NOT NULL"
+        args = [self.region.get()]
+        if self.subregion.get() != "Все участки":
+            query += " AND subregion=?"
+            args.append(self.subregion.get())
+        rows=con.execute(query,args).fetchall()
+        con.close()
+        if not rows:
+            messagebox.showinfo("Маршрут","Пока нет непроверенных точек с координатами X/Y. Сначала импортируй проверенный CSV с координатами.")
+            return
+        # Simple nearest-neighbour ordering in the supplied map coordinate system.
+        remaining=list(rows); current=(0.0,0.0); ordered=[]
+        while remaining:
+            idx=min(range(len(remaining)),key=lambda i:(remaining[i][3]-current[0])**2+(remaining[i][4]-current[1])**2)
+            item=remaining.pop(idx);ordered.append(item);current=(item[3],item[4])
+        win=tk.Toplevel(self);win.title("Порядок обхода — "+self.region.get());win.geometry("650x500")
+        ttk.Label(win,text="Черновой порядок по близости координат (не учитывает дороги, рельеф, высоту, препятствия, телепорты и положение персонажа).",wraplength=610).pack(anchor="w",padx=12,pady=10)
+        box=tk.Listbox(win,font=("Segoe UI",10));box.pack(fill="both",expand=True,padx=12,pady=8)
+        for i,r in enumerate(ordered,1):box.insert("end",f"{i}. {r[1]} — {r[2]}  [{r[3]:g}, {r[4]:g}]")
+        ttk.Button(win,text="Закрыть",command=win.destroy).pack(anchor="e",padx=12,pady=10)
+
+if __name__ == "__main__":
+    ensure_db()
+    ChestHunter().mainloop()
